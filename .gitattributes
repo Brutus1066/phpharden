@@ -1,2 +1,5 @@
 *.sh text eol=lf
 *.png binary
+
+# PHP's sample files, byte for byte on every system
+tests/data/php.ini-* -text
