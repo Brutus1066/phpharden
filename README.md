@@ -1,5 +1,7 @@
 # PHPHarden
 
+[![RepoShine 100/100](https://img.shields.io/badge/RepoShine-100%2F100-0b6e7a)](https://kindware.dev/reposhine/?repo=Brutus1066/phpharden) [![crates.io](https://img.shields.io/crates/v/phpharden)](https://crates.io/crates/phpharden)
+
 How well is PHP set up on this server? PHPHarden reads PHP's settings files (php.ini, the extra `.ini` files in its scan folder, and every **PHP-FPM pool**) and shows, part by part, **what PHP really uses**, the **file and line** it comes from (or that it is PHP's built-in default), why it matters and **what to change**. It knows the layouts of Debian, Ubuntu, RHEL, Fedora, Alpine, Arch, openSUSE, the official Docker image, Homebrew, Remi, cPanel, Plesk and Windows (XAMPP, Laragon, WampServer). It never runs PHP, shows no phpinfo page and changes nothing.
 
 ![PHPHarden showing a made-up server: a pool open on every network address, a socket any user can use, errors shown to visitors, and PHP 8.2 near the end of its support](https://raw.githubusercontent.com/Brutus1066/phpharden/main/docs/screenshot.png)
