@@ -4,7 +4,7 @@
 
 How well is PHP set up on this server? PHPHarden reads PHP's settings files (php.ini, the extra `.ini` files in its scan folder, and every **PHP-FPM pool**) and shows, part by part, **what PHP really uses**, the **file and line** it comes from (or that it is PHP's built-in default), why it matters and **what to change**. It knows the layouts of Debian, Ubuntu, RHEL, Fedora, Alpine, Arch, openSUSE, the official Docker image, Homebrew, Remi, cPanel, Plesk and Windows (XAMPP, Laragon, WampServer). It never runs PHP, shows no phpinfo page and changes nothing.
 
-![PHPHarden showing a made-up server: a pool open on every network address, a socket any user can use, errors shown to visitors, and PHP 8.2 near the end of its support](https://raw.githubusercontent.com/Brutus1066/phpharden/main/docs/screenshot.png)
+![PHPHarden showing a made-up server: a pool open on every network address, a socket any user can use, errors shown to visitors, PHP 8.2 near the end of its support, and a site's .user.ini that turns errors back on](https://raw.githubusercontent.com/Brutus1066/phpharden/main/docs/screenshot.png)
 
 Output of `phpharden demo`, rendered as an image. The demo's server is made up.
 
@@ -34,6 +34,7 @@ sudo phpharden audit            # read settings files only root can read
 phpharden audit --root /mnt/disk          # a Linux system's files under a folder (a mounted disk, a container's files)
 phpharden audit --ini /etc/php.ini --scan-dir /etc/php.d   # one php.ini (and its scan folder)
 phpharden audit --fpm /etc/php-fpm.conf   # one PHP-FPM configuration and its pools
+phpharden audit --webroot /var/www/site   # also the .user.ini files in a site's folders (repeatable)
 phpharden audit --json          # for scripts
 phpharden audit --report php.md # also save a Markdown (.md) or JSON (.json) report
 phpharden demo                  # a made-up server, offline
@@ -52,10 +53,21 @@ Each part of PHP reads its own settings, so each is judged on its own:
 | Command line (`php`) | Only what matters there: `allow_url_include`. Showing errors is normal on the command line. A shared php.ini on a system where no web part of PHP is installed (a `php:cli` image) is judged the same way. |
 | PHP-FPM, Apache mod_php, php-cgi | Errors shown to visitors, error logging, `expose_php`, `allow_url_include`, assertions, arguments in stack traces, session cookie settings (HttpOnly, Secure, SameSite, strict mode, ids in URLs, id strength), `cgi.fix_pathinfo`, `phar.readonly`, `mail.add_x_header`, files run with every script (`auto_prepend_file`). For information: `allow_url_fopen`, `open_basedir`, `disable_functions`, where sessions are kept. |
 | Each PHP-FPM pool | Its own `php_value` / `php_admin_value` settings on top of php.ini, and how it is reached: listening on every network address (anyone who can reach the port can run code), a socket any local user can use (`listen.mode` 0666), running as root, `security.limit_extensions` empty or allowing non-PHP files, the status page, `clear_env`. |
+| `.user.ini` files (with `--webroot`) | What a site's own files change for its folders: see below. |
 | All pools of one PHP-FPM | Pools for different users sharing one OPcache without `opcache.validate_permission`, when OPcache is loaded (always from PHP 8.5, before that with a `zend_extension=opcache` line). |
 | The PHP version | Out of PHP's security support, support ending within 90 days, or, for PHP's own builds (Docker, Homebrew, Windows), not the newest release of its branch. |
 
 What PHP uses is worked out the way PHP does it: its built-in defaults (taken from PHP's source, so a missing php.ini, as in the official Docker image, is judged correctly), then php.ini, then the scan folder's files in alphabetical order, then each pool's `php_value` settings and, after them, its `php_admin_value` settings, which therefore always win. PHP-FPM's `include=` files are followed, a pool set up across several files is put together (pool names match whatever their case, as in PHP-FPM), and `$pool` is replaced by the pool's name. A socket's `listen.mode` is judged as it is: `listen.acl_users` adds to it and does not replace it. A pool lists only what differs from its php.ini, so a server with many pools stays readable.
+
+## `.user.ini` files
+
+PHP-FPM and php-cgi read `.user.ini` files from a site's folders, so a site can change settings that php.ini made safe. With `--webroot DIR`, PHPHarden searches that folder (the site's document root) and reports each folder that has one, with what it changes on top of the folders above it.
+
+- Each PHP-FPM pool and php-cgi is judged separately, with its own `user_ini.filename`. A setting fixed with `php_admin_value` cannot be changed by the file, and a finding that applies to some pools only says which.
+- Lines PHP ignores are listed for information (`--all`) as doing nothing: settings only php.ini or the pool may set (such as `expose_php`), `extension=` lines, switching `zend.assertions` to or from -1, turning `phar.readonly` off and turning OPcache on.
+- `auto_prepend_file` and `auto_append_file` are medium: security plugins use them, and so do some backdoors.
+- Apache's mod_php does not read `.user.ini`. With only mod_php, the files are listed and not judged.
+- Folder links are not followed (they can loop), and the search has limits; anything skipped is listed.
 
 ## How it decides
 
@@ -69,7 +81,7 @@ What PHP uses is worked out the way PHP does it: its built-in defaults (taken fr
 
 ## What it does not look at
 
-- Settings made in the web server's own configuration (`php_admin_value` in Apache's files) or by `ini_set()` in scripts, and `.user.ini` files in web folders.
+- Settings made in the web server's own configuration (`php_admin_value` in Apache's files) or by `ini_set()` in scripts. `.user.ini` files are read only with `--webroot`.
 - The web server itself (whether it serves the FPM status page, whether port 9000 is reachable from outside). The findings say when that is the deciding question.
 - Which extensions are loaded, file permissions of the web folders, and the code of the sites.
 - WampServer's Apache reads its own copy of the settings (`phpForApache.ini`), which is not read; use `--ini` for it.

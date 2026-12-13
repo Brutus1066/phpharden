@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.0 (2026-12-13)
+
+- New `--webroot DIR` (repeatable): judges the `.user.ini` files in a site's folders, one report section per folder that has one, with the file and line of each problem.
+- Follows PHP's rules for them: each PHP-FPM pool and php-cgi is judged separately, a pool's `php_admin_value` cannot be changed, and lines PHP ignores (settings only php.ini may set, extensions, some run-time values) are listed as doing nothing.
+- `auto_prepend_file` / `auto_append_file` set in a `.user.ini` are a medium finding, with whether the file exists.
+- Folder links are not followed, and the search has limits; anything skipped is listed.
+- An audit of a server with PHP-FPM or php-cgi without `--webroot` says that `.user.ini` files can change the results.
+- The demo shows a `.user.ini` example.
+
 ## 0.1.0 (2026-12-12)
 
 First release.
