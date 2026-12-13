@@ -200,6 +200,9 @@ pub fn summary(a: &Audit, all: bool) {
         a.count(Severity::Low),
         a.count(Severity::Info),
     );
+    if let Some(hint) = webroot_hint(a) {
+        println!("  {DIM}{hint}{DIM:#}");
+    }
     if !a.gaps.is_empty() {
         println!("  {YELLOW}Could not read{YELLOW:#} ({}):", a.gaps.len());
         for g in a.gaps.iter().take(if all { usize::MAX } else { 6 }) {
@@ -229,6 +232,17 @@ pub fn summary(a: &Audit, all: bool) {
 }
 
 /// A Markdown report with every finding, Info included.
+/// Said when PHP serves web pages here and no web folder was given: .user.ini files there
+/// can change what this report shows.
+fn webroot_hint(a: &Audit) -> Option<&'static str> {
+    let web = a.installs.iter().flat_map(|i| &i.parts).any(|p| {
+        p.installed && matches!(p.sapi, crate::layout::Sapi::Fpm | crate::layout::Sapi::Cgi)
+    });
+    (a.webroots.is_empty() && web).then_some(
+        ".user.ini files in web folders can change these settings for a site: add --webroot DIR to judge them too.",
+    )
+}
+
 pub fn markdown(a: &Audit) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "# PHPHarden report\n");
@@ -286,6 +300,9 @@ pub fn markdown(a: &Audit) -> String {
             }
             md_findings(&mut s, &p.findings);
         }
+    }
+    if let Some(hint) = webroot_hint(a) {
+        let _ = writeln!(s, "{hint}\n");
     }
     if !a.gaps.is_empty() {
         let _ = writeln!(s, "## Could not read\n");

@@ -243,3 +243,53 @@ fn menu_reads_choices() {
         "{t}"
     );
 }
+
+#[test]
+fn webroot_judges_user_ini_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = dir.path();
+    debian(r);
+    let root = r.to_str().unwrap();
+    // A clean server exits 0; the hint says .user.ini files were not looked at.
+    let o = run(&["audit", "--root", root]);
+    assert_eq!(code(&o), 0, "{}", text(&o));
+    assert!(text(&o).contains("add --webroot DIR"), "{}", text(&o));
+    // A site's .user.ini turns errors on: high, exit 2, file and line named.
+    write(
+        r,
+        "var/www/html/shop/.user.ini",
+        "display_errors = On\nexpose_php = On\n",
+    );
+    let o = run(&["audit", "--root", root, "--webroot", "/var/www/html"]);
+    let t = text(&o);
+    assert_eq!(code(&o), 2, "{t}");
+    assert!(t.contains(".user.ini in /var/www/html/shop"), "{t}");
+    assert!(t.contains("(/var/www/html/shop/.user.ini:1)"), "{t}");
+    assert!(!t.contains("add --webroot DIR"), "{t}");
+    // expose_php cannot be set there: shown for information with --all only.
+    assert!(!t.contains("expose_php here does nothing"), "{t}");
+    let o = run(&[
+        "audit",
+        "--root",
+        root,
+        "--webroot",
+        "/var/www/html",
+        "--all",
+    ]);
+    assert!(
+        text(&o).contains("expose_php here does nothing"),
+        "{}",
+        text(&o)
+    );
+    // JSON lists the web roots.
+    let o = run(&[
+        "audit",
+        "--root",
+        root,
+        "--webroot",
+        "/var/www/html",
+        "--json",
+    ]);
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["webroots"][0], "/var/www/html");
+}

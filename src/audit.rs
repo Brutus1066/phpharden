@@ -5,6 +5,7 @@ use crate::config;
 use crate::fpm;
 use crate::fs::Fs;
 use crate::layout::{self, Install, Packaging, Sapi, Version};
+use crate::userini;
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
@@ -41,6 +42,9 @@ pub struct Audit {
     pub support_data: String,
     pub installs: Vec<InstallReport>,
     pub gaps: Vec<String>,
+    /// Web folders searched for `.user.ini` files (--webroot).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub webroots: Vec<String>,
 }
 
 impl Audit {
@@ -61,11 +65,17 @@ impl Audit {
     }
 }
 
-pub fn run(fs: &Fs, installs: Vec<Install>, scope: &str, today: jiff::civil::Date) -> Audit {
+pub fn run(
+    fs: &Fs,
+    installs: Vec<Install>,
+    scope: &str,
+    webroots: &[String],
+    today: jiff::civil::Date,
+) -> Audit {
     let mut gaps = Vec::new();
     let reports = installs
         .into_iter()
-        .map(|i| one(fs, i, today, &mut gaps))
+        .map(|i| one(fs, i, webroots, today, &mut gaps))
         .collect();
     gaps.sort();
     gaps.dedup();
@@ -80,6 +90,7 @@ pub fn run(fs: &Fs, installs: Vec<Install>, scope: &str, today: jiff::civil::Dat
         support_data: crate::support::DATA_DATE.into(),
         installs: reports,
         gaps,
+        webroots: webroots.to_vec(),
     }
 }
 
@@ -88,11 +99,20 @@ fn sorted(mut v: Vec<Finding>) -> Vec<Finding> {
     v
 }
 
-fn one(fs: &Fs, i: Install, today: jiff::civil::Date, gaps: &mut Vec<String>) -> InstallReport {
+fn one(
+    fs: &Fs,
+    i: Install,
+    webroots: &[String],
+    today: jiff::civil::Date,
+    gaps: &mut Vec<String>,
+) -> InstallReport {
     let any_installed = i.sapis.iter().any(|s| s.installed) || i.packaging == Packaging::Given;
     let branch = i.version.branch.clone();
     let mut parts = Vec::new();
     let mut fpm_base: Option<(config::Effective, Sapi, usize)> = None;
+    // The parts of PHP that read .user.ini files: PHP-FPM pools and php-cgi.
+    let mut readers: Vec<userini::Context> = Vec::new();
+    let mut maybe_reader: Option<config::Effective> = None;
     for s in &i.sapis {
         let mut eff = config::load(fs, s.ini.as_deref(), s.scan_dir.as_deref());
         eff.patched = i.patched.clone();
@@ -129,6 +149,17 @@ fn one(fs: &Fs, i: Install, today: jiff::civil::Date, gaps: &mut Vec<String>) ->
             ));
         }
         part.findings = sorted(checks::settings(&eff, judged_as, branch.as_deref()));
+        if s.sapi == Sapi::Cgi {
+            readers.push(userini::Context {
+                label: "php-cgi".into(),
+                sapi: Sapi::Cgi,
+                eff: eff.clone(),
+                locked: Default::default(),
+                maybe: false,
+            });
+        } else if s.sapi == Sapi::Shared && s.web && maybe_reader.is_none() {
+            maybe_reader = Some(eff.clone());
+        }
         let is_fpm_base = s.sapi == Sapi::Fpm || (s.sapi == Sapi::Shared && fpm_base.is_none());
         parts.push(part);
         if is_fpm_base {
@@ -189,6 +220,18 @@ fn one(fs: &Fs, i: Install, today: jiff::civil::Date, gaps: &mut Vec<String>) ->
                 });
             }
             found.extend(checks::pool(p, docker));
+            readers.push(userini::Context {
+                label: format!("pool [{}]", p.name),
+                sapi: Sapi::Fpm,
+                eff: eff.clone(),
+                locked: p
+                    .php
+                    .iter()
+                    .filter(|v| v.admin)
+                    .map(|v| v.key.clone())
+                    .collect(),
+                maybe: false,
+            });
             let mut files: Vec<String> = p
                 .settings
                 .values()
@@ -213,6 +256,20 @@ fn one(fs: &Fs, i: Install, today: jiff::civil::Date, gaps: &mut Vec<String>) ->
             gaps.push(format!("{main}: no pools found (PHP-FPM would not start)"));
         }
     }
+    if readers.is_empty()
+        && let Some(eff) = maybe_reader
+    {
+        readers.push(userini::Context {
+            label: "PHP".into(),
+            sapi: Sapi::Shared,
+            eff,
+            locked: Default::default(),
+            maybe: true,
+        });
+    }
+    if any_installed {
+        user_ini_parts(fs, webroots, &readers, branch.as_deref(), &mut parts, gaps);
+    }
     let findings = if any_installed {
         sorted(crate::support::check(&i.version, i.packaging, today))
     } else {
@@ -224,6 +281,70 @@ fn one(fs: &Fs, i: Install, today: jiff::civil::Date, gaps: &mut Vec<String>) ->
         version: i.version,
         findings,
         parts,
+    }
+}
+
+/// One part per web folder with its own `.user.ini` file; a part saying so when there is
+/// none, or when nothing here reads them.
+fn user_ini_parts(
+    fs: &Fs,
+    webroots: &[String],
+    readers: &[userini::Context],
+    branch: Option<&str>,
+    parts: &mut Vec<Part>,
+    gaps: &mut Vec<String>,
+) {
+    for root in webroots {
+        if readers.is_empty() {
+            // Only mod_php or the command line: the files are there for nothing (or for another PHP).
+            let reader = userini::Context {
+                label: "-".into(),
+                sapi: Sapi::Shared,
+                eff: config::Effective::default(),
+                locked: Default::default(),
+                maybe: false,
+            };
+            let mut ignore = Vec::new();
+            let found = userini::audit(fs, root, &[reader], branch, &mut ignore);
+            if !found.is_empty() {
+                parts.push(Part {
+                    title: format!(".user.ini files under {root}"),
+                    sapi: Sapi::Apache,
+                    pool: None,
+                    files: found.iter().flat_map(|f| f.files.clone()).collect(),
+                    installed: true,
+                    note: Some(format!(
+                        "{} folder(s) have a .user.ini file, but no PHP-FPM or php-cgi of this PHP reads them (mod_php and the command line do not). Not judged.",
+                        found.len()
+                    )),
+                    findings: Vec::new(),
+                });
+            }
+            continue;
+        }
+        let found = userini::audit(fs, root, readers, branch, gaps);
+        if found.is_empty() {
+            parts.push(Part {
+                title: format!(".user.ini files under {root}"),
+                sapi: readers[0].sapi,
+                pool: None,
+                files: Vec::new(),
+                installed: true,
+                note: Some("None found.".into()),
+                findings: Vec::new(),
+            });
+        }
+        for f in found {
+            parts.push(Part {
+                title: format!(".user.ini in {}", f.dir),
+                sapi: readers[0].sapi,
+                pool: None,
+                files: f.files,
+                installed: true,
+                note: f.note,
+                findings: f.findings,
+            });
+        }
     }
 }
 
@@ -239,10 +360,25 @@ pub enum Target {
 }
 
 pub fn audit(target: &Target, today: jiff::civil::Date) -> Result<Audit, String> {
+    audit_with(target, &[], today)
+}
+
+/// The audit, also looking for `.user.ini` files in each web folder given.
+pub fn audit_with(
+    target: &Target,
+    webroots: &[String],
+    today: jiff::civil::Date,
+) -> Result<Audit, String> {
     match target {
         Target::ThisComputer => {
             let fs = Fs::here();
-            Ok(run(&fs, layout::find(&fs), "this computer", today))
+            Ok(run(
+                &fs,
+                layout::find(&fs),
+                "this computer",
+                webroots,
+                today,
+            ))
         }
         Target::Root(dir) => {
             if !dir.join("etc").is_dir() && !dir.join("usr").is_dir() && !dir.join("opt").is_dir() {
@@ -257,6 +393,7 @@ pub fn audit(target: &Target, today: jiff::civil::Date) -> Result<Audit, String>
                 &fs,
                 layout::find(&fs),
                 &format!("the files under {}", shown.display()),
+                webroots,
                 today,
             ))
         }
@@ -268,7 +405,7 @@ pub fn audit(target: &Target, today: jiff::civil::Date) -> Result<Audit, String>
                 }
             }
             let i = layout::given(&fs, ini.as_deref(), scan_dir.as_deref(), fpm.as_deref());
-            Ok(run(&fs, vec![i], "the files given", today))
+            Ok(run(&fs, vec![i], "the files given", webroots, today))
         }
     }
 }
@@ -518,5 +655,86 @@ mod tests {
     fn not_a_system_folder() {
         let dir = tempfile::tempdir().unwrap();
         assert!(audit(&Target::Root(dir.path().to_path_buf()), today()).is_err());
+    }
+
+    #[test]
+    fn user_ini_files_with_pools_and_with_mod_php_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        let safe = "display_errors = Off\nlog_errors = On\nexpose_php = Off\nzend.assertions = -1\nsession.cookie_httponly = 1\nsession.cookie_secure = 1\nsession.use_strict_mode = 1\nsession.cookie_samesite = Lax\n";
+        write(r, "etc/php/8.4/fpm/php.ini", safe);
+        write(
+            r,
+            "etc/php/8.4/fpm/php-fpm.conf",
+            "include=/etc/php/8.4/fpm/pool.d/*.conf\n",
+        );
+        write(
+            r,
+            "etc/php/8.4/fpm/pool.d/a.conf",
+            "[a]\nuser = a\nlisten = /run/a.sock\nphp_admin_flag[display_errors] = off\n",
+        );
+        write(
+            r,
+            "etc/php/8.4/fpm/pool.d/b.conf",
+            "[b]\nuser = b\nlisten = /run/b.sock\n",
+        );
+        write(r, "usr/sbin/php-fpm8.4", "");
+        write(r, "var/www/site/.user.ini", "display_errors = On\n");
+        let roots = ["/var/www/site".to_string()];
+        let a = audit_with(&Target::Root(r.to_path_buf()), &roots, today()).unwrap();
+        assert_eq!(a.webroots, roots);
+        let part = a.installs[0]
+            .parts
+            .iter()
+            .find(|p| p.title == ".user.ini in /var/www/site")
+            .unwrap();
+        let d = part
+            .findings
+            .iter()
+            .find(|f| f.id == "display_errors")
+            .unwrap();
+        assert_eq!(d.severity, Severity::High);
+        // pool [a] fixes display_errors with php_admin_flag
+        assert!(
+            d.why.ends_with("Applies to pool [b]; not to pool [a]."),
+            "{}",
+            d.why
+        );
+        assert_eq!(a.worst(), Some(Severity::High));
+        // Without --webroot nothing of it is judged.
+        let plain = audit(&Target::Root(r.to_path_buf()), today()).unwrap();
+        assert!(plain.all_findings().all(|f| f.id != "display_errors"));
+
+        // The same files with only Apache's mod_php: not read, so not judged.
+        let dir2 = tempfile::tempdir().unwrap();
+        let r2 = dir2.path();
+        write(r2, "etc/php/8.4/apache2/php.ini", safe);
+        write(r2, "usr/lib/apache2/modules/libphp8.4.so", "");
+        write(r2, "var/www/site/.user.ini", "display_errors = On\n");
+        let a = audit_with(&Target::Root(r2.to_path_buf()), &roots, today()).unwrap();
+        let part = a.installs[0].parts.last().unwrap();
+        assert_eq!(part.title, ".user.ini files under /var/www/site");
+        assert!(
+            part.note
+                .as_deref()
+                .unwrap()
+                .contains("no PHP-FPM or php-cgi")
+        );
+        assert!(a.all_findings().all(|f| f.id != "display_errors"));
+        // A web folder with no such files says so.
+        write(r, "var/www/empty/index.php", "");
+        let a = audit_with(
+            &Target::Root(r.to_path_buf()),
+            &["/var/www/empty".into()],
+            today(),
+        )
+        .unwrap();
+        assert!(
+            a.installs[0]
+                .parts
+                .iter()
+                .any(|p| p.title == ".user.ini files under /var/www/empty"
+                    && p.note.as_deref() == Some("None found."))
+        );
     }
 }

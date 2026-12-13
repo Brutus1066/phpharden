@@ -42,6 +42,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("session.use_strict_mode", "0"),
     ("session.use_trans_sid", "0"),
     ("upload_max_filesize", "2M"),
+    ("user_ini.filename", ".user.ini"),
     ("zend.assertions", "1"),
     ("zend.exception_ignore_args", "0"),
 ];

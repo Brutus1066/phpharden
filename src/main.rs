@@ -51,6 +51,10 @@ pub struct AuditArgs {
     /// Audit this PHP-FPM file (php-fpm.conf, with its includes) and its pools.
     #[arg(long, value_name = "FILE")]
     fpm: Option<String>,
+    /// A web site's document root: also judge the .user.ini files in it and its folders.
+    /// Can be given more than once. With --root, the path is inside that folder.
+    #[arg(long, value_name = "DIR")]
+    webroot: Vec<String>,
     #[command(flatten)]
     out: OutputArgs,
     /// Exit 2 when there is a finding of this level or worse.
@@ -161,7 +165,7 @@ fn check_report_name(out: &OutputArgs) -> Result<(), String> {
 
 pub fn run_audit(a: AuditArgs) -> Result<i32, String> {
     check_report_name(&a.out)?;
-    let result = audit::audit(&target(&a), today())?;
+    let result = audit::audit_with(&target(&a), &a.webroot, today())?;
     show(&result, &a.out, a.fail_on, "how well PHP is set up")
 }
 

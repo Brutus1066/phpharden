@@ -6,6 +6,15 @@
 use crate::config::{MAX_FILE, plain_error};
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EntryKind {
+    File,
+    Dir,
+    /// A symbolic link (or a Windows junction): not followed when walking folders.
+    Link,
+    Other,
+}
+
 #[derive(Debug, Clone)]
 pub struct Fs {
     root: Option<PathBuf>,
@@ -63,6 +72,25 @@ impl Fs {
         let mut v: Vec<String> = rd
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        Ok(v)
+    }
+
+    /// What is in a folder, sorted by name, without following links: (name, kind).
+    pub fn entries(&self, shown_dir: &str) -> Result<Vec<(String, EntryKind)>, String> {
+        let rd = std::fs::read_dir(self.real(shown_dir)).map_err(|e| plain_error(&e))?;
+        let mut v: Vec<(String, EntryKind)> = rd
+            .flatten()
+            .map(|e| {
+                let kind = match e.file_type() {
+                    Ok(t) if t.is_symlink() => EntryKind::Link,
+                    Ok(t) if t.is_dir() => EntryKind::Dir,
+                    Ok(t) if t.is_file() => EntryKind::File,
+                    _ => EntryKind::Other,
+                };
+                (e.file_name().to_string_lossy().into_owned(), kind)
+            })
             .collect();
         v.sort();
         Ok(v)

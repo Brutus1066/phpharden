@@ -144,6 +144,50 @@ pub fn audit() -> Audit {
             findings: sorted(found),
         });
     }
+    // A .user.ini in the shop's folder turns errors back on.
+    let contexts: Vec<crate::userini::Context> = [&blog, &shop]
+        .iter()
+        .map(|p| crate::userini::Context {
+            label: format!("pool [{}]", p.name),
+            sapi: Sapi::Fpm,
+            eff: checks::pool_effective(&fpm, p),
+            locked: p
+                .php
+                .iter()
+                .filter(|v| v.admin)
+                .map(|v| v.key.clone())
+                .collect(),
+            maybe: false,
+        })
+        .collect();
+    let file = "/srv/shop/public/.user.ini".to_string();
+    let folders = [crate::userini::Folder {
+        dir: "/srv/shop/public".into(),
+        chain: vec![(".user.ini".into(), file.clone())],
+    }];
+    let texts = [(
+        file,
+        "display_errors = On\nexpose_php = On\nauto_prepend_file = helpers/boot.php\n".to_string(),
+    )]
+    .into_iter()
+    .collect();
+    for f in crate::userini::report(
+        &crate::fs::Fs::under(std::path::Path::new("/nonexistent-phpharden-demo")),
+        &folders,
+        &texts,
+        &contexts,
+        Some("8.2"),
+    ) {
+        parts.push(Part {
+            title: format!(".user.ini in {}", f.dir),
+            sapi: Sapi::Fpm,
+            pool: None,
+            files: f.files,
+            installed: true,
+            note: f.note,
+            findings: f.findings,
+        });
+    }
     Audit {
         schema: 1,
         tool: "phpharden".into(),
@@ -159,6 +203,7 @@ pub fn audit() -> Audit {
             parts,
         }],
         gaps: Vec::new(),
+        webroots: vec!["/srv/shop/public".into()],
     }
 }
 
@@ -178,6 +223,8 @@ mod tests {
             "display_errors",
             "opcache.validate_permission",
             "expose_php",
+            "userini.auto_prepend_file",
+            "userini.no-effect",
         ] {
             assert!(ids.contains(&want), "{want} missing from {ids:?}");
         }
