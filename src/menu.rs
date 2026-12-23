@@ -1,7 +1,7 @@
 //! The interactive menu: numbered choices, one line of input each. It needs no special
 //! terminal support, so it works the same in PowerShell, cmd and any Linux shell.
 
-use crate::{OutputArgs, audit_all, demo, report_file};
+use crate::{OutputArgs, audit_all, demo, fix_here, report_file, why_here};
 use anstream::{print, println};
 use anstyle::{AnsiColor, Style};
 use phpharden::report;
@@ -16,16 +16,23 @@ const RED: Style = AnsiColor::BrightRed.on_default().bold();
 enum Choice {
     Audit,
     AuditAll,
+    Why,
+    Fix,
     Report,
     Demo,
 }
 
-const ITEMS: [(Choice, &str); 4] = [
+const ITEMS: [(Choice, &str); 6] = [
     (Choice::Audit, "Audit PHP on this computer"),
     (
         Choice::AuditAll,
         "Audit, showing everything (information and every file)",
     ),
+    (
+        Choice::Why,
+        "Why does a setting have its value? (which file decides)",
+    ),
+    (Choice::Fix, "Show ready lines that fix what was found"),
     (Choice::Report, "Audit and save a Markdown report"),
     (Choice::Demo, "Demo with a made-up server (offline)"),
 ];
@@ -64,6 +71,11 @@ pub fn run() -> Result<i32, String> {
         let done = match choice {
             Choice::Audit => audit_all(false),
             Choice::AuditAll => audit_all(true),
+            Choice::Why => match ask("setting, such as display_errors >") {
+                Some(s) if !s.is_empty() => why_here(&s),
+                _ => Ok(0),
+            },
+            Choice::Fix => fix_here(),
             Choice::Report => {
                 let day = jiff::Timestamp::now().strftime("%Y-%m-%d").to_string();
                 let name = format!("phpharden-report-{day}.md");

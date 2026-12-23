@@ -1,7 +1,7 @@
 //! What PHP really uses: its built-in defaults, then php.ini, then the scan folder's files in
 //! alphabetical order (main/php_ini.c, php_alphasort), each later value replacing the earlier.
 
-use crate::ini::{self, Section};
+use crate::ini::{self, Known, Reader, Section};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -14,6 +14,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("auto_append_file", ""),
     ("auto_prepend_file", ""),
     ("cgi.fix_pathinfo", "1"),
+    ("cgi.force_redirect", "1"),
     ("disable_classes", ""),
     ("disable_functions", ""),
     ("display_errors", "1"),
@@ -25,13 +26,18 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("html_errors", "1"),
     ("log_errors", "0"),
     ("mail.add_x_header", "0"),
+    ("max_execution_time", "30"),
     ("max_input_vars", "1000"),
+    ("memory_limit", "128M"),
+    ("mysqli.default_pw", ""),
+    ("opcache.enable", "1"),
     ("opcache.restrict_api", ""),
     ("opcache.validate_permission", "0"),
     ("opcache.validate_root", "0"),
     ("open_basedir", ""),
     ("phar.readonly", "1"),
     ("post_max_size", "8M"),
+    ("register_argc_argv", "1"),
     ("session.cookie_httponly", "0"),
     ("session.cookie_samesite", ""),
     ("session.cookie_secure", "0"),
@@ -43,9 +49,72 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("session.use_trans_sid", "0"),
     ("upload_max_filesize", "2M"),
     ("user_ini.filename", ".user.ini"),
+    ("xdebug.discover_client_host", "0"),
+    ("xdebug.mode", "develop"),
+    ("xdebug.start_with_request", "default"),
     ("zend.assertions", "1"),
     ("zend.exception_ignore_args", "0"),
 ];
+
+/// Built-in values that differ from PHP 8.4's: (setting, value, first or only version).
+/// From the same source files on the branches PHP-7.4 to PHP-8.6.
+pub fn version_defaults(branch: &str) -> Vec<(String, String, String)> {
+    let since = |major, minor| crate::checks::at_least(branch, major, minor);
+    let mut v = Vec::new();
+    if !since(8, 0) {
+        v.push(("display_startup_errors", "0"));
+    }
+    if since(8, 5) {
+        v.push(("register_argc_argv", "0"));
+    }
+    if since(8, 6) {
+        v.push(("session.cookie_httponly", "1"));
+        v.push(("session.cookie_samesite", "Lax"));
+        v.push(("session.use_strict_mode", "1"));
+    }
+    v.into_iter()
+        .map(|(k, x)| (k.into(), x.into(), format!("PHP {branch}")))
+        .collect()
+}
+
+/// A setting that holds a password, as far as its name and value tell.
+fn secret(key: &str, value: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    let v = value.to_ascii_lowercase();
+    ["pass", "_pw", "secret", "token", "auth", "credential"]
+        .iter()
+        .any(|w| k.contains(w))
+        // session.save_path = "tcp://redis:6379?auth=..." or "redis://user:word@host"
+        || ["auth", "pass", "secret"].iter().any(|w| v.contains(&format!("{w}=")) || v.contains(&format!("{w}[")))
+        || v.split_once("://").is_some_and(|(_, rest)| rest.contains('@'))
+}
+
+/// Text from a settings file or a file name, made safe to print. A site writes its own
+/// `.user.ini` files and folder names: control characters in them could change what an
+/// administrator's terminal shows, and a new line could add a setting to `fix`'s output.
+pub fn printable(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            // Also the signs that turn the direction of text around.
+            let hidden = matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+            if c.is_control() || hidden { ' ' } else { c }
+        })
+        .collect()
+}
+
+/// A value for a report: passwords are not repeated.
+pub fn shown(key: &str, value: &str) -> String {
+    match value.trim() {
+        "" => "(empty)".into(),
+        v if secret(key, v) => "(set, not shown)".into(),
+        v => printable(v),
+    }
+}
+
+pub fn shown_setting(key: &str, s: &Setting) -> String {
+    let as_written = !s.origin.is_default() && !s.raw.trim().is_empty();
+    shown(key, if as_written { &s.raw } else { &s.value })
+}
 
 /// Where a value comes from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -53,7 +122,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
 pub enum Origin {
     /// No file sets it: PHP's own built-in value.
     Default,
-    /// No file sets it: a built-in value the distribution changed in its build of PHP.
+    /// No file sets it: a built-in value of this version of PHP, or of the distribution's build.
     Patched { by: String },
     /// A php.ini or scan-folder file.
     File { file: String, line: usize },
@@ -63,6 +132,12 @@ pub enum Origin {
         file: String,
         line: usize,
         admin: bool,
+    },
+    /// Apache's or nginx's own configuration; `by` is the directive.
+    WebServer {
+        file: String,
+        line: usize,
+        by: String,
     },
 }
 
@@ -87,6 +162,7 @@ impl Origin {
                 line,
                 admin: false,
             } => format!("{file}:{line} (php_value)"),
+            Origin::WebServer { file, line, by } => format!("{file}:{line} ({by})"),
         }
     }
 }
@@ -121,8 +197,20 @@ pub struct Effective {
     /// Every `extension=` and `zend_extension=` value, in order (a name repeats, so the
     /// settings map keeps only the last).
     pub extensions: Vec<String>,
-    /// Places that could not be read, and lines PHP would not accept.
+    /// What `${NAME}` in later files finds: php.ini's settings, without a pool's own.
+    #[serde(skip)]
+    pub known: Known,
+    /// Places that could not be read.
     pub gaps: Vec<String>,
+    /// php.ini or a scan folder file that could not be read: what PHP uses is then unknown.
+    #[serde(skip)]
+    pub unreadable: Vec<String>,
+    /// Where PHP stops reading a file: (file, line, reason).
+    #[serde(skip)]
+    pub broken: Vec<(String, usize, String)>,
+    /// Every value set, in the order PHP reads them.
+    #[serde(skip)]
+    pub history: Vec<(String, Setting)>,
     /// Built-in values a distribution changed: (setting, value, distribution).
     #[serde(skip)]
     pub patched: Vec<(String, String, String)>,
@@ -155,23 +243,20 @@ impl Effective {
         })
     }
 
+    /// Sets a value on top of what is there.
+    pub fn put(&mut self, key: String, s: Setting) {
+        self.history.push((key.clone(), s.clone()));
+        self.set.insert(key, s);
+    }
+
     /// Applies one file's settings on top of what is there.
     pub fn apply(&mut self, text: &str, shown: &str) {
-        let parsed = ini::parse(text);
+        let parsed = ini::parse(text, Reader::PhpIni, &self.known);
         self.files.push(shown.to_string());
-        for (line, why) in &parsed.problems {
-            self.gaps.push(format!(
-                "{shown}:{line}: {why} (PHP stops reading this file here)"
-            ));
+        if let Some((line, why)) = &parsed.problem {
+            self.broken.push((shown.to_string(), *line, why.clone()));
         }
-        // PHP stops at its first syntax error: values after it are not used.
-        let stop = parsed
-            .problems
-            .iter()
-            .map(|p| p.0)
-            .min()
-            .unwrap_or(usize::MAX);
-        for e in parsed.entries.into_iter().filter(|e| e.line < stop) {
+        for e in parsed.entries {
             match &e.section {
                 Section::Path(p) | Section::Host(p) => {
                     let kind = if matches!(e.section, Section::Path(_)) {
@@ -188,10 +273,16 @@ impl Effective {
                     });
                 }
                 Section::Global | Section::Named(_) => {
-                    if e.key == "extension" || e.key == "zend_extension" {
-                        self.extensions.push(e.value.clone());
+                    if ["extension", "zend_extension"]
+                        .iter()
+                        .any(|k| e.key.eq_ignore_ascii_case(k))
+                    {
+                        self.extensions.push(e.value);
+                        continue;
                     }
-                    self.set.insert(
+                    self.known
+                        .insert(e.key.clone(), (e.value.clone(), e.unresolved.clone()));
+                    self.put(
                         e.key,
                         Setting {
                             value: e.value,
@@ -229,7 +320,10 @@ pub fn load(fs: &crate::fs::Fs, ini: Option<&str>, scan_dir: Option<&str>) -> Ef
     if let Some(path) = ini {
         match fs.read(path) {
             Ok(text) => e.apply(&text, path),
-            Err(why) => e.gaps.push(format!("{path}: {why}")),
+            Err(why) => {
+                e.gaps.push(format!("{path}: {why}"));
+                e.unreadable.push(path.to_string());
+            }
         }
     }
     if let Some(dir) = scan_dir {
@@ -242,12 +336,18 @@ pub fn load(fs: &crate::fs::Fs, ini: Option<&str>, scan_dir: Option<&str>) -> Ef
                     }
                     match fs.read(&path) {
                         Ok(text) => e.apply(&text, &path),
-                        Err(why) => e.gaps.push(format!("{path}: {why}")),
+                        Err(why) => {
+                            e.gaps.push(format!("{path}: {why}"));
+                            e.unreadable.push(path);
+                        }
                     }
                 }
             }
             Err(why) if why == "not found" => {}
-            Err(why) => e.gaps.push(format!("{dir}: {why}")),
+            Err(why) => {
+                e.gaps.push(format!("{dir}: {why}"));
+                e.unreadable.push(dir.to_string());
+            }
         }
     }
     e
@@ -288,7 +388,47 @@ mod tests {
         e.apply("a = 1\nb = \"open\nc = 3\n", "x.ini");
         assert!(e.set.contains_key("a"));
         assert!(!e.set.contains_key("c"));
-        assert_eq!(e.gaps.len(), 1);
+        assert_eq!((e.broken[0].0.as_str(), e.broken[0].1), ("x.ini", 2));
+    }
+
+    #[test]
+    fn defaults_follow_the_version() {
+        let get = |branch: &str, key: &str| {
+            let e = Effective {
+                patched: version_defaults(branch),
+                ..Effective::default()
+            };
+            let s = e.get(key).unwrap();
+            (s.value.clone(), s.origin.describe())
+        };
+        assert_eq!(get("8.4", "session.use_strict_mode").0, "0");
+        let (value, from) = get("8.6", "session.use_strict_mode");
+        assert_eq!(
+            (value.as_str(), from.as_str()),
+            ("1", "PHP 8.6's built-in default: no file sets it")
+        );
+        assert_eq!(get("8.6", "session.cookie_samesite").0, "Lax");
+        assert_eq!(get("8.4", "register_argc_argv").0, "1");
+        assert_eq!(get("8.5", "register_argc_argv").0, "0");
+        assert_eq!(get("7.4", "display_startup_errors").0, "0");
+    }
+
+    #[test]
+    fn passwords_are_not_shown() {
+        for (k, v) in [
+            ("mysqli.default_pw", "x"),
+            ("session.save_path", "tcp://10.0.0.5:6379?auth=x"),
+            ("session.save_path", "tcp://h:6379?auth[]=u&auth[]=x"),
+            ("session.save_path", "redis://u:x@h"),
+            ("newrelic.auth_token", "x"),
+        ] {
+            assert_eq!(shown(k, v), "(set, not shown)", "{k}");
+        }
+        assert_eq!(
+            shown("session.save_path", "/var/lib/php/sessions"),
+            "/var/lib/php/sessions"
+        );
+        assert_eq!(shown("open_basedir", ""), "(empty)");
     }
 
     #[test]

@@ -96,6 +96,27 @@ impl Fs {
         Ok(v)
     }
 
+    /// Owner, group and mode; None where files have none, or where they say nothing: a folder
+    /// given with --root that everybody can write to, such as a Windows drive seen from WSL.
+    pub fn owner(&self, shown: &str) -> Option<(u32, u32, u32)> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Some(r) = &self.root
+                && std::fs::metadata(r).ok()?.mode() & 0o002 != 0
+            {
+                return None;
+            }
+            let m = std::fs::metadata(self.real(shown)).ok()?;
+            Some((m.uid(), m.gid(), m.mode()))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = shown;
+            None
+        }
+    }
+
     /// Joins a folder and a name the way the audited system writes paths.
     pub fn join(&self, dir: &str, name: &str) -> String {
         let sep = if self.windows_style(dir) { '\\' } else { '/' };

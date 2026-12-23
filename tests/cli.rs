@@ -88,11 +88,11 @@ fn a_well_set_up_server_exits_0() {
         "--fail-on",
         "medium",
     ]);
-    assert_eq!(code(&o), 2, "{}", text(&o));
+    assert_eq!(code(&o), 1, "{}", text(&o));
 }
 
 #[test]
-fn high_findings_exit_2_and_say_where() {
+fn high_findings_exit_1_and_say_where() {
     let dir = tempfile::tempdir().unwrap();
     debian(dir.path());
     write(
@@ -102,7 +102,7 @@ fn high_findings_exit_2_and_say_where() {
     );
     let o = run(&["audit", "--root", dir.path().to_str().unwrap()]);
     let t = text(&o);
-    assert_eq!(code(&o), 2, "{t}");
+    assert_eq!(code(&o), 1, "{t}");
     assert!(
         t.contains("PHP-FPM listens on every network address"),
         "{t}"
@@ -153,7 +153,7 @@ fn json_and_reports() {
         "--report",
         "x.txt",
     ]);
-    assert_eq!(code(&o), 1);
+    assert_eq!(code(&o), 2);
 }
 
 #[test]
@@ -186,21 +186,21 @@ fn single_files() {
         ids.contains(&"display_errors") && !ids.contains(&"allow_url_include"),
         "{ids:?}"
     );
-    assert_eq!(code(&o), 2);
+    assert_eq!(code(&o), 1);
 }
 
 #[test]
-fn errors_exit_1() {
+fn errors_exit_2() {
     assert_eq!(
         code(&run(&["audit", "--root", "/no/such/folder/at/all"])),
-        1
+        2
     );
-    assert_eq!(code(&run(&["audit", "--ini", "/no/such/php.ini"])), 1);
-    assert_eq!(code(&run(&["--no-such-option"])), 1);
+    assert_eq!(code(&run(&["audit", "--ini", "/no/such/php.ini"])), 2);
+    assert_eq!(code(&run(&["--no-such-option"])), 2);
     let dir = tempfile::tempdir().unwrap();
     assert_eq!(
         code(&run(&["audit", "--root", dir.path().to_str().unwrap()])),
-        1,
+        2,
         "not a system folder"
     );
 }
@@ -210,14 +210,18 @@ fn nothing_found_is_said() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("etc")).unwrap();
     let o = run(&["audit", "--root", dir.path().to_str().unwrap()]);
-    assert_eq!(code(&o), 0);
+    assert_eq!(
+        code(&o),
+        2,
+        "nothing was checked, so it is not a clean result"
+    );
     assert!(text(&o).contains("No PHP found"));
 }
 
 #[test]
 fn demo_runs_offline() {
     let o = run(&["demo"]);
-    assert_eq!(code(&o), 2);
+    assert_eq!(code(&o), 1);
     let t = text(&o);
     assert!(
         t.contains("made-up server") && t.contains("PHP-FPM pool [shop]"),
@@ -234,7 +238,7 @@ fn menu_reads_choices() {
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    c.stdin.take().unwrap().write_all(b"x\n4\nq\n").unwrap();
+    c.stdin.take().unwrap().write_all(b"x\n6\nq\n").unwrap();
     let o = c.wait_with_output().unwrap();
     let t = String::from_utf8_lossy(&o.stdout);
     assert_eq!(o.status.code(), Some(0));
@@ -262,7 +266,7 @@ fn webroot_judges_user_ini_files() {
     );
     let o = run(&["audit", "--root", root, "--webroot", "/var/www/html"]);
     let t = text(&o);
-    assert_eq!(code(&o), 2, "{t}");
+    assert_eq!(code(&o), 1, "{t}");
     assert!(t.contains(".user.ini in /var/www/html/shop"), "{t}");
     assert!(t.contains("(/var/www/html/shop/.user.ini:1)"), "{t}");
     assert!(!t.contains("add --webroot DIR"), "{t}");
@@ -292,4 +296,140 @@ fn webroot_judges_user_ini_files() {
     ]);
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v["webroots"][0], "/var/www/html");
+}
+
+#[test]
+fn why_shows_which_file_decides() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = dir.path();
+    debian(r);
+    write(
+        r,
+        "etc/php/8.5/fpm/conf.d/20-site.ini",
+        "display_errors = stderr\n",
+    );
+    write(
+        r,
+        "etc/php/8.5/fpm/pool.d/www.conf",
+        "[www]\nuser = www-data\nlisten = /run/a.sock\nphp_flag[display_errors] = on\n",
+    );
+    let o = run(&[
+        "why",
+        "display_errors",
+        "--root",
+        r.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(code(&o), 0, "{}", text(&o));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let pool = &v[2];
+    assert_eq!(pool["part"], "PHP-FPM pool [www]");
+    assert_eq!(pool["used"]["value"], "1");
+    assert_eq!(
+        pool["used"]["source"],
+        "/etc/php/8.5/fpm/pool.d/www.conf:4 (php_value)"
+    );
+    assert_eq!(pool["replaces"][0]["value"], "stderr");
+    assert_eq!(pool["replaces"][1]["value"], "Off");
+    let t = text(&run(&[
+        "why",
+        "display_errors",
+        "--root",
+        r.to_str().unwrap(),
+    ]));
+    assert!(t.contains("replaces stderr"), "{t}");
+    let t = text(&run(&["why", "made.up", "--root", r.to_str().unwrap()]));
+    assert!(t.contains("no file sets it"), "{t}");
+}
+
+#[test]
+fn what_fix_prints_does_fix_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = dir.path();
+    debian(r);
+    let root = r.to_str().unwrap();
+    write(
+        r,
+        "etc/php/8.5/fpm/php.ini",
+        "allow_url_include = On\nmemory_limit = -1\n",
+    );
+    write(
+        r,
+        "etc/php/8.5/fpm/conf.d/99-mine.ini",
+        "display_errors = On\n",
+    );
+    let args = ["audit", "--root", root, "--fail-on", "low"];
+    assert_eq!(code(&run(&args)), 1);
+    let o = run(&["fix", "--root", root]);
+    let t = text(&o);
+    assert_eq!(code(&o), 0, "{t}");
+    let name = "etc/php/8.5/fpm/conf.d/zz-hardening.ini";
+    assert!(t.contains(&format!("Save as /{name}")), "{t}");
+    // Including what it leaves to decide on.
+    let all = t
+        .replace("\n;session.cookie_secure", "\nsession.cookie_secure")
+        .replace("\n;cgi.fix_pathinfo", "\ncgi.fix_pathinfo");
+    write(r, name, &all);
+    let o = run(&args);
+    assert_eq!(code(&o), 0, "{}", text(&o));
+}
+
+#[test]
+fn ignored_findings_are_left_out_and_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "php.ini", "display_errors = On\n");
+    let ini = dir.path().join("php.ini");
+    let args = ["audit", "--ini", ini.to_str().unwrap()];
+    assert_eq!(code(&run(&args)), 1);
+    let o = run(&[&args[..], &["--ignore", "display_errors"]].concat());
+    assert_eq!(code(&o), 0, "{}", text(&o));
+    assert!(text(&o).contains("1 finding(s) left out: --ignore display_errors"));
+}
+
+#[test]
+fn the_web_server_s_own_settings_are_judged() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = dir.path();
+    debian(r);
+    write(
+        r,
+        "etc/nginx/sites-enabled/shop",
+        "server {\n  fastcgi_param PHP_VALUE \"display_errors=On\";\n}\n",
+    );
+    // Without mod_php Apache's php_* lines are not PHP's settings.
+    write(
+        r,
+        "etc/apache2/sites-enabled/a.conf",
+        "php_flag display_errors on\n",
+    );
+    let o = run(&["audit", "--root", r.to_str().unwrap()]);
+    let t = text(&o);
+    assert_eq!(code(&o), 1, "{t}");
+    assert!(
+        t.contains("(/etc/nginx/sites-enabled/shop:2 (PHP_VALUE))"),
+        "{t}"
+    );
+    assert!(!t.contains("a.conf"), "{t}");
+}
+
+/// A settings file that cannot be read is not a clean result.
+#[cfg(unix)]
+#[test]
+fn unreadable_settings_exit_2() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let r = dir.path();
+    debian(r);
+    let ini = r.join("etc/php/8.5/fpm/php.ini");
+    std::fs::set_permissions(&ini, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&ini).is_ok() {
+        return; // root reads everything
+    }
+    let o = run(&["audit", "--root", r.to_str().unwrap()]);
+    let t = text(&o);
+    assert_eq!(code(&o), 2, "{t}");
+    assert!(
+        t.contains("NOT JUDGED") && !t.contains("[OK] WELL SET UP"),
+        "{t}"
+    );
 }

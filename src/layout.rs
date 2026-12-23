@@ -6,7 +6,7 @@ use crate::fs::Fs;
 use serde::Serialize;
 
 /// The part of PHP that reads a settings file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Sapi {
     /// The `php` command.
@@ -18,6 +18,7 @@ pub enum Sapi {
     /// php-cgi.
     Cgi,
     /// One php.ini read by every part (RHEL, Alpine, Arch, Docker images, Windows).
+    #[default]
     Shared,
 }
 
@@ -320,8 +321,10 @@ fn shared_layouts(fs: &Fs, v: &mut Vec<Install>) {
             scan: "/usr/local/etc/php/conf.d",
             fpm: "/usr/local/etc/php-fpm.conf",
             programs: &["/usr/local/bin/php", "/usr/local/sbin/php-fpm"],
-            // php:fpm has php-fpm, php:apache mod_php; php:cli has neither.
+            // php:fpm has php-fpm, php:apache mod_php; php:cli has neither. FrankenPHP's image
+            // is built on the same layout.
             web: &[
+                "/usr/local/bin/frankenphp",
                 "/usr/local/sbin/php-fpm",
                 "/usr/local/bin/php-cgi",
                 "/usr/lib/apache2/modules/libphp.so",

@@ -7,7 +7,7 @@
 use crate::checks::{self, Finding, Severity};
 use crate::config::{Effective, Origin, Setting};
 use crate::fs::{EntryKind, Fs};
-use crate::ini::{self, Section};
+use crate::ini::{self, Reader, Section};
 use crate::layout::Sapi;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -28,6 +28,7 @@ pub const MODES: &[(&str, Mode)] = &[
     ("auto_append_file", Mode::PerDir),
     ("auto_prepend_file", Mode::PerDir),
     ("cgi.fix_pathinfo", Mode::System),
+    ("cgi.force_redirect", Mode::System),
     ("disable_classes", Mode::System),
     ("disable_functions", Mode::System),
     ("display_errors", Mode::PerDir),
@@ -39,7 +40,10 @@ pub const MODES: &[(&str, Mode)] = &[
     ("html_errors", Mode::PerDir),
     ("log_errors", Mode::PerDir),
     ("mail.add_x_header", Mode::PerDir),
+    ("max_execution_time", Mode::PerDir),
     ("max_input_vars", Mode::PerDir),
+    ("memory_limit", Mode::PerDir),
+    ("mysqli.default_pw", Mode::PerDir),
     ("opcache.enable", Mode::PerDir),
     ("opcache.restrict_api", Mode::System),
     ("opcache.validate_permission", Mode::System),
@@ -47,6 +51,7 @@ pub const MODES: &[(&str, Mode)] = &[
     ("open_basedir", Mode::PerDir),
     ("phar.readonly", Mode::PerDir),
     ("post_max_size", Mode::PerDir),
+    ("register_argc_argv", Mode::PerDir),
     ("session.cookie_httponly", Mode::PerDir),
     ("session.cookie_samesite", Mode::PerDir),
     ("session.cookie_secure", Mode::PerDir),
@@ -59,6 +64,9 @@ pub const MODES: &[(&str, Mode)] = &[
     ("upload_max_filesize", Mode::PerDir),
     ("user_ini.cache_ttl", Mode::System),
     ("user_ini.filename", Mode::System),
+    ("xdebug.discover_client_host", Mode::PerDir),
+    ("xdebug.mode", Mode::System),
+    ("xdebug.start_with_request", Mode::PerDir),
     ("zend.assertions", Mode::PerDir),
     ("zend.exception_ignore_args", Mode::PerDir),
 ];
@@ -205,24 +213,14 @@ fn apply(
         let Some(text) = texts.get(path) else {
             continue;
         };
-        let parsed = ini::parse(text);
-        let stop = parsed
-            .problems
-            .iter()
-            .map(|p| p.0)
-            .min()
-            .unwrap_or(usize::MAX);
-        for e in parsed.entries.into_iter().filter(|e| e.line < stop) {
+        let parsed = ini::parse(text, Reader::UserIni, &ctx.eff.known);
+        for e in parsed.entries {
             if matches!(e.section, Section::Path(_) | Section::Host(_)) {
                 continue; // said once, in `gaps`
             }
             let skip = |why: &str| NoEffect {
                 key: e.key.clone(),
-                value: if e.raw.trim().is_empty() {
-                    "(empty)".into()
-                } else {
-                    e.raw.trim().to_string()
-                },
+                value: crate::config::shown(&e.key, &e.raw),
                 file: path.clone(),
                 line: e.line,
                 why: why.to_string(),
@@ -392,8 +390,8 @@ pub fn audit(
             }
             match fs.read(p) {
                 Ok(t) => {
-                    let parsed = ini::parse(&t);
-                    for (line, why) in &parsed.problems {
+                    let parsed = ini::parse(&t, Reader::UserIni, &Default::default());
+                    if let Some((line, why)) = &parsed.problem {
                         gaps.push(format!(
                             "{p}:{line}: {why} (PHP stops reading this file here)"
                         ));

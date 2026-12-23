@@ -32,9 +32,34 @@ jobs:
       - name: Audit the PHP this runner has (read-only)
         shell: bash
         run: |
-          cargo run --locked -- audit --all --fail-on never
-          cargo run --locked -- audit --json --fail-on never > audit.json
-          cargo run --locked -- demo || [ $? -eq 2 ]
+          # 2 is fine here: some runners have no PHP.
+          cargo run --locked -- audit --all --fail-on never || [ $? -eq 2 ]
+          cargo run --locked -- audit --json --fail-on never > audit.json || [ $? -eq 2 ]
+          cargo run --locked -- demo || [ $? -eq 1 ]
+
+  real-php:
+    name: same values as PHP ${{ matrix.php }}
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ["8.2", "8.3", "8.4", "8.5", "8.6"]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup target add x86_64-unknown-linux-musl
+      - run: cargo build --locked --target x86_64-unknown-linux-musl
+      - name: Compare in PHP's official image, without and with a php.ini
+        run: |
+          docker run --rm -v "$PWD:/src:ro" -w /src php:${{ matrix.php }}-fpm sh -ec '
+            apt-get update -qq && apt-get install -qq -y python3-minimal >/dev/null
+            bin=/src/target/x86_64-unknown-linux-musl/debug/phpharden
+            python3 tests/real-php.py $bin php-fpm
+            cp /usr/local/etc/php/php.ini-development /usr/local/etc/php/php.ini
+            python3 tests/real-php.py $bin php-fpm
+            $bin fix > /usr/local/etc/php/conf.d/zz-hardening.ini
+            python3 tests/real-php.py $bin php-fpm'
 
   msrv:
     runs-on: ubuntu-latest

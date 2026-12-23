@@ -6,15 +6,15 @@ use crate::layout::{Packaging, Version};
 use jiff::civil::Date;
 
 /// When the table below was taken.
-pub const DATA_DATE: &str = "2026-12-12";
+pub const DATA_DATE: &str = "2026-12-23";
 
 /// (branch, active support ends, security support ends, newest release at DATA_DATE).
 pub const BRANCHES: &[(&str, &str, &str, &str)] = &[
-    ("8.6", "2028-12-31", "2030-12-31", "8.6.0"),
-    ("8.5", "2027-12-31", "2029-12-31", "8.5.13"),
-    ("8.4", "2026-12-31", "2028-12-31", "8.4.28"),
-    ("8.3", "2025-12-31", "2027-12-31", "8.3.37"),
-    ("8.2", "2024-12-31", "2026-12-31", "8.2.36"),
+    ("8.6", "2028-12-31", "2030-12-31", "8.6.1"),
+    ("8.5", "2027-12-31", "2029-12-31", "8.5.14"),
+    ("8.4", "2026-12-31", "2028-12-31", "8.4.29"),
+    ("8.3", "2025-12-31", "2027-12-31", "8.3.38"),
+    ("8.2", "2024-12-31", "2026-12-31", "8.2.37"),
     ("8.1", "2023-11-25", "2025-12-31", "8.1.34"),
     ("8.0", "2022-11-26", "2023-11-26", "8.0.30"),
     ("7.4", "2021-11-28", "2022-11-28", "7.4.33"),
@@ -24,6 +24,69 @@ pub const BRANCHES: &[(&str, &str, &str, &str)] = &[
     ("7.0", "2018-01-04", "2019-01-10", "7.0.33"),
     ("5.6", "2017-01-19", "2018-12-31", "5.6.40"),
 ];
+
+/// Bugs in PHP itself that CISA lists as used in real attacks: (names, Windows only, what an
+/// attacker needs and gets, the first fixed release of each branch). From the CVE records.
+type Attacked = (
+    &'static str,
+    bool,
+    &'static str,
+    &'static [(&'static str, &'static str)],
+);
+const ATTACKED: &[Attacked] = &[
+    (
+        "CVE-2026-109618 and CVE-2026-109619",
+        false,
+        "They let a visitor run code on the server without logging in.",
+        &[
+            ("8.2", "8.2.35"),
+            ("8.3", "8.3.36"),
+            ("8.4", "8.4.27"),
+            ("8.5", "8.5.12"),
+        ],
+    ),
+    (
+        "CVE-2024-4577",
+        true,
+        "Where Apache runs php-cgi, as XAMPP is set up to, it lets a visitor run code on the server.",
+        &[("8.1", "8.1.29"), ("8.2", "8.2.20"), ("8.3", "8.3.8")],
+    ),
+    (
+        "CVE-2019-11043",
+        false,
+        "With some nginx and PHP-FPM setups it lets a visitor run code on the server.",
+        &[("7.1", "7.1.33"), ("7.2", "7.2.24"), ("7.3", "7.3.11")],
+    ),
+];
+
+/// Only for builds of PHP's own releases: distributions fix their packages without changing
+/// PHP's number.
+fn attacked(branch: &str, exact: &str, packaging: Packaging) -> Option<Finding> {
+    let hits: Vec<(&Attacked, &str)> = ATTACKED
+        .iter()
+        .filter(|a| !a.1 || packaging == Packaging::Windows)
+        .filter_map(|a| {
+            let fixed = a.3.iter().find(|f| f.0 == branch)?.1;
+            (!newer_or_same(exact, fixed)).then_some((a, fixed))
+        })
+        .collect();
+    let fixed = hits
+        .iter()
+        .map(|h| h.1)
+        .reduce(|a, b| if newer_or_same(a, b) { a } else { b })?;
+    let why: Vec<String> = hits
+        .iter()
+        .map(|(a, _)| format!("{}. {}", a.0, a.2))
+        .collect();
+    Some(finding(
+        "php.version.attacked",
+        Severity::High,
+        &format!("PHP {exact} has a bug that is used in real attacks"),
+        &format!("On CISA's list of attacked bugs: {}", why.join(" ")),
+        &format!("Update to PHP {fixed} or later today, then look for signs of a break-in."),
+        Some(exact),
+    ))
+}
 
 fn date(s: &str) -> Date {
     s.parse().expect("dates in the table are valid")
@@ -74,6 +137,13 @@ pub fn check(v: &Version, packaging: Packaging, today: Date) -> Vec<Finding> {
         ));
         return out;
     }
+    let hit = v
+        .exact
+        .as_deref()
+        .filter(|_| !distro)
+        .and_then(|e| attacked(branch, e, packaging));
+    let is_attacked = hit.is_some();
+    out.extend(hit);
     let security_end = row.map(|r| date(r.2));
     if older_than_table || security_end.is_some_and(|d| d < today) {
         let ended = security_end.map(|d| format!(" on {d}")).unwrap_or_default();
@@ -139,6 +209,7 @@ pub fn check(v: &Version, packaging: Packaging, today: Date) -> Vec<Finding> {
     // distributions keep their own numbers and backport fixes.
     if let Some(exact) = &v.exact
         && !distro
+        && !is_attacked
         && newer_or_same(newest, exact)
         && newest != exact
     {
@@ -268,18 +339,55 @@ mod tests {
         let today = date("2026-12-12");
         assert_eq!(
             ids(&check(
-                &v(Some("8.5"), Some("8.5.2")),
+                &v(Some("8.5"), Some("8.5.12")),
                 Packaging::Upstream,
                 today
             )),
             [("php.version.patch", Severity::Medium)]
         );
-        assert!(check(&v(Some("8.5"), Some("8.5.13")), Packaging::Upstream, today).is_empty());
+        assert!(check(&v(Some("8.5"), Some("8.5.14")), Packaging::Upstream, today).is_empty());
         assert!(check(&v(Some("8.5"), Some("8.5.20")), Packaging::Upstream, today).is_empty());
         assert!(
             check(&v(Some("8.5"), Some("8.5.2")), Packaging::Distro, today).is_empty(),
             "distributions backport"
         );
+    }
+
+    #[test]
+    fn attacked_releases() {
+        let today = date("2026-12-23");
+        let get = |exact: &str, p| {
+            let branch: Vec<&str> = exact.split('.').take(2).collect();
+            check(&v(Some(&branch.join(".")), Some(exact)), p, today)
+                .into_iter()
+                .find(|f| f.id == "php.version.attacked")
+        };
+        let f = get("8.4.26", Packaging::Upstream).unwrap();
+        assert!(
+            f.severity == Severity::High && f.fix.contains("8.4.27"),
+            "{f:?}"
+        );
+        assert!(get("8.4.27", Packaging::Upstream).is_none());
+        assert!(
+            get("8.4.26", Packaging::Distro).is_none(),
+            "distributions backport"
+        );
+        assert!(get("8.6.0", Packaging::Upstream).is_none());
+        // The highest of the fixed releases, and php-cgi's bug only on Windows.
+        let f = get("8.2.4", Packaging::Windows).unwrap();
+        assert!(
+            f.why.contains("CVE-2024-4577") && f.fix.contains("8.2.35"),
+            "{f:?}"
+        );
+        assert!(
+            !get("8.2.4", Packaging::Upstream)
+                .unwrap()
+                .why
+                .contains("CVE-2024-4577")
+        );
+        assert!(get("8.1.20", Packaging::Upstream).is_none());
+        assert!(get("8.1.20", Packaging::Windows).is_some());
+        assert!(get("7.3.5", Packaging::Upstream).is_some());
     }
 
     #[test]

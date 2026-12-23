@@ -63,7 +63,7 @@ pub fn audit() -> Audit {
     );
     let mut fpm = Effective::default();
     fpm.apply(
-        "display_errors = Off\nlog_errors = On\nexpose_php = On\nallow_url_include = Off\nzend.assertions = -1\nzend.exception_ignore_args = On\nsession.cookie_httponly = 1\nsession.cookie_secure = 1\nsession.cookie_samesite = Lax\nsession.save_path = /var/lib/php/sessions\n",
+        "display_errors = Off\nlog_errors = On\nexpose_php = On\nallow_url_include = Off\nregister_argc_argv = Off\nzend.assertions = -1\nzend.exception_ignore_args = On\nsession.cookie_httponly = 1\nsession.cookie_secure = 1\nsession.cookie_samesite = Lax\nsession.save_path = /var/lib/php/sessions\n",
         "/etc/php/8.2/fpm/php.ini",
     );
     fpm.apply(
@@ -103,6 +103,8 @@ pub fn audit() -> Audit {
         installed: true,
         note: None,
         findings: sorted(checks::settings(&cli, Sapi::Cli, Some("8.2"))),
+        effective: Some(cli.clone()),
+        ..Part::default()
     };
     let mut fpm_findings = checks::settings(&fpm, Sapi::Fpm, Some("8.2"));
     let all_pools = crate::fpm::Fpm {
@@ -121,6 +123,9 @@ pub fn audit() -> Audit {
             installed: true,
             note: None,
             findings: fpm_findings.clone(),
+            effective: Some(fpm.clone()),
+            drop_in: Some("/etc/php/8.2/fpm/conf.d/99-hardening.ini".into()),
+            ..Part::default()
         },
     ];
     for p in [&blog, &shop] {
@@ -142,6 +147,8 @@ pub fn audit() -> Audit {
             installed: true,
             note: None,
             findings: sorted(found),
+            effective: Some(eff),
+            ..Part::default()
         });
     }
     // A .user.ini in the shop's folder turns errors back on.
@@ -186,6 +193,7 @@ pub fn audit() -> Audit {
             installed: true,
             note: f.note,
             findings: f.findings,
+            ..Part::default()
         });
     }
     Audit {
@@ -202,6 +210,8 @@ pub fn audit() -> Audit {
             version,
             parts,
         }],
+        web_server: Vec::new(),
+        ignored: Vec::new(),
         gaps: Vec::new(),
         webroots: vec!["/srv/shop/public".into()],
     }

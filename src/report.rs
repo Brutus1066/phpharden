@@ -88,6 +88,9 @@ pub fn print(a: &Audit, all: bool) {
             print_part(p, all);
         }
     }
+    for p in &a.web_server {
+        print_part(p, all);
+    }
     println!();
     summary(a, all);
 }
@@ -116,7 +119,7 @@ fn print_part(p: &Part, all: bool) {
     if let Some(n) = &p.note {
         println!("      {YELLOW}note:{YELLOW:#} {n}");
     }
-    if !p.installed {
+    if !p.installed || (p.not_judged && p.findings.is_empty()) {
         return;
     }
     if shown.is_empty() {
@@ -169,6 +172,43 @@ fn print_findings(v: &[Finding], all: bool, pad: &str) {
     }
 }
 
+/// The answer to `phpharden why SETTING`.
+pub fn why(key: &str, rows: &[crate::why::Row]) {
+    let mut php = "";
+    for r in rows {
+        if r.php != php {
+            println!("  {BOLD}{}{BOLD:#}", r.php);
+            php = &r.php;
+        }
+        println!("    {CYAN}{}{CYAN:#}", r.part);
+        match &r.used {
+            Some(p) => println!(
+                "      {BOLD}{key} = {}{BOLD:#}  {DIM}({}){DIM:#}",
+                p.value, p.source
+            ),
+            None => println!(
+                "      {YELLOW}no file sets it{YELLOW:#}, and phpharden does not know PHP's own value for it"
+            ),
+        }
+        if !r.depends_on.is_empty() {
+            println!(
+                "      {YELLOW}depends on{YELLOW:#} the environment PHP is started with: {}",
+                r.depends_on.join(", ")
+            );
+        }
+        for p in &r.replaces {
+            println!("      {DIM}replaces {}  ({}){DIM:#}", p.value, p.source);
+        }
+        for p in &r.only_for {
+            println!(
+                "      only for some requests: {}  {DIM}({}){DIM:#}",
+                p.value, p.source
+            );
+        }
+    }
+    println!();
+}
+
 /// Explanations are wrapped to this many characters (after the indent), so that they read
 /// well in an 80 to 120 column terminal and in reports.
 const WIDTH: usize = 92;
@@ -219,8 +259,14 @@ pub fn summary(a: &Audit, all: bool) {
     let counts = format!(
         "{RED}{h} high{RED:#}, {YELLOW}{m} medium{YELLOW:#}, {BLUE}{l} low{BLUE:#}, {DIM}{n} for information{DIM:#}"
     );
+    for (id, n) in &a.ignored {
+        println!("  {DIM}{n} finding(s) left out: --ignore {id}{DIM:#}");
+    }
     match a.worst() {
         _ if a.installs.is_empty() => println!("  {YELLOW}[??] NOTHING TO AUDIT{YELLOW:#}"),
+        None | Some(Severity::Low | Severity::Info) if a.incomplete() => {
+            println!("  {YELLOW}[??] NOT ALL COULD BE JUDGED{YELLOW:#}  {counts}")
+        }
         Some(Severity::High) => println!("  {RED}[!!] FIX THESE{RED:#}  {counts}"),
         Some(Severity::Medium) => println!("  {YELLOW}[!]  WORTH FIXING{YELLOW:#}  {counts}"),
         _ => println!("  {GREEN}[OK] WELL SET UP{GREEN:#}  {counts}"),
@@ -231,7 +277,6 @@ pub fn summary(a: &Audit, all: bool) {
     );
 }
 
-/// A Markdown report with every finding, Info included.
 /// Said when PHP serves web pages here and no web folder was given: .user.ini files there
 /// can change what this report shows.
 fn webroot_hint(a: &Audit) -> Option<&'static str> {
@@ -243,6 +288,7 @@ fn webroot_hint(a: &Audit) -> Option<&'static str> {
     )
 }
 
+/// A Markdown report with every finding, Info included.
 pub fn markdown(a: &Audit) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "# PHPHarden report\n");
@@ -300,6 +346,16 @@ pub fn markdown(a: &Audit) -> String {
             }
             md_findings(&mut s, &p.findings);
         }
+    }
+    for p in &a.web_server {
+        let _ = writeln!(s, "## {}\n", p.title);
+        if p.findings.is_empty() {
+            let _ = writeln!(s, "Nothing to change.\n");
+        }
+        md_findings(&mut s, &p.findings);
+    }
+    for (id, n) in &a.ignored {
+        let _ = writeln!(s, "{n} finding(s) left out with `--ignore {id}`.\n");
     }
     if let Some(hint) = webroot_hint(a) {
         let _ = writeln!(s, "{hint}\n");

@@ -4,7 +4,7 @@
 //! pool's name, and a relative `include` path starts at FPM's install prefix.
 
 use crate::fs::Fs;
-use crate::ini::{self, Section};
+use crate::ini::{self, Known, Reader, Section};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -52,6 +52,9 @@ pub struct Fpm {
     pub global: BTreeMap<String, Value>,
     pub pools: Vec<Pool>,
     pub gaps: Vec<String>,
+    /// Files and folders that could not be read: pools may be missing.
+    #[serde(skip)]
+    pub unreadable: Vec<String>,
 }
 
 /// More nested includes than this means a loop.
@@ -59,14 +62,15 @@ pub struct Fpm {
 const MAX_FILES: usize = 1000;
 const MAX_DEPTH: usize = 8;
 
-pub fn read(fs: &Fs, main: &str) -> Fpm {
+/// `known` holds php.ini's settings, which `${NAME}` finds.
+pub fn read(fs: &Fs, main: &str, known: &Known) -> Fpm {
     let mut f = Fpm {
         main: main.to_string(),
         ..Fpm::default()
     };
     let mut current: Option<String> = None;
     let prefix = prefix_of(fs, main);
-    load(fs, main, &prefix, &mut f, &mut current, 0);
+    load(fs, main, &prefix, known, &mut f, &mut current, 0);
     f
 }
 
@@ -88,6 +92,7 @@ fn load(
     fs: &Fs,
     path: &str,
     prefix: &str,
+    known: &Known,
     f: &mut Fpm,
     current: &mut Option<String>,
     depth: usize,
@@ -112,18 +117,13 @@ fn load(
         Ok(t) => t,
         Err(e) => {
             f.gaps.push(format!("{path}: {e}"));
+            f.unreadable.push(path.to_string());
             return;
         }
     };
     f.files.push(path.to_string());
-    let parsed = ini::parse(&text);
-    let stop = parsed
-        .problems
-        .iter()
-        .map(|p| p.0)
-        .min()
-        .unwrap_or(usize::MAX);
-    for (line, why) in &parsed.problems {
+    let parsed = ini::parse(&text, Reader::Fpm, known);
+    if let Some((line, why)) = &parsed.problem {
         // FPM refuses to start with a broken file; what was read so far is still shown.
         f.gaps.push(format!(
             "{path}:{line}: {why} (PHP-FPM would refuse to start)"
@@ -131,7 +131,7 @@ fn load(
     }
     // Sections carry over from one file into the files it includes, as in FPM.
     let mut last_section: Option<Section> = None;
-    for e in parsed.entries.into_iter().filter(|e| e.line < stop) {
+    for e in parsed.entries {
         if last_section.as_ref() != Some(&e.section) {
             *current = match &e.section {
                 Section::Named(n) if !n.eq_ignore_ascii_case("global") => Some(n.clone()),
@@ -151,12 +151,14 @@ fn load(
             match fs.glob(&pattern) {
                 Ok(files) => {
                     for file in files {
-                        load(fs, &file, prefix, f, current, depth + 1);
+                        load(fs, &file, prefix, known, f, current, depth + 1);
                     }
                 }
-                Err(why) => f
-                    .gaps
-                    .push(format!("{path}:{}: include={}: {why}", e.line, e.value)),
+                Err(why) => {
+                    f.gaps
+                        .push(format!("{path}:{}: include={}: {why}", e.line, e.value));
+                    f.unreadable.push(e.value.clone());
+                }
             }
             // The including file goes on in the section the included files ended in, as in
             // FPM, until it starts a new section itself.
@@ -271,7 +273,11 @@ mod tests {
             "usr/local/etc/php-fpm.d/zz-docker.conf",
             "[global]\ndaemonize = no\n\n[www]\nlisten = 9000\n",
         );
-        let f = read(&Fs::under(r), "/usr/local/etc/php-fpm.conf");
+        let f = read(
+            &Fs::under(r),
+            "/usr/local/etc/php-fpm.conf",
+            &Default::default(),
+        );
         assert!(f.gaps.is_empty(), "{:?}", f.gaps);
         assert_eq!(f.pools.len(), 1);
         let www = &f.pools[0];
@@ -308,7 +314,11 @@ mod tests {
             "etc/php/8.3/fpm/pool.d/www.conf",
             "[www]\nuser = www-data\nlisten = /run/php/php8.3-fpm.sock\n",
         );
-        let f = read(&Fs::under(r), "/etc/php/8.3/fpm/php-fpm.conf");
+        let f = read(
+            &Fs::under(r),
+            "/etc/php/8.3/fpm/php-fpm.conf",
+            &Default::default(),
+        );
         let names: Vec<&str> = f.pools.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["shop", "www"]);
         let shop = &f.pools[0];
@@ -339,7 +349,7 @@ mod tests {
             "etc/php-fpm.conf",
             "[global]\npid = x\n[php]\nlisten = 9000\n[www]\nuser = a\n[WWW]\nlisten = 9001\n",
         );
-        let f = read(&Fs::under(r), "/etc/php-fpm.conf");
+        let f = read(&Fs::under(r), "/etc/php-fpm.conf", &Default::default());
         let names: Vec<&str> = f.pools.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["php", "www"]);
         assert_eq!(f.pools[1].get("listen").unwrap().value, "9001");
@@ -358,7 +368,7 @@ mod tests {
                 &format!("include=/etc/d/*.conf\n[{n}]\nuser = {n}\n"),
             );
         }
-        let f = read(&Fs::under(r), "/etc/php-fpm.conf");
+        let f = read(&Fs::under(r), "/etc/php-fpm.conf", &Default::default());
         assert_eq!(f.files.len(), MAX_FILES);
         assert!(f.gaps.iter().any(|g| g.starts_with("more than")));
     }
@@ -372,13 +382,13 @@ mod tests {
             "etc/php-fpm.conf",
             "include=/etc/php-fpm.conf\n[www]\nuser = a\n",
         );
-        let f = read(&Fs::under(r), "/etc/php-fpm.conf");
+        let f = read(&Fs::under(r), "/etc/php-fpm.conf", &Default::default());
         assert!(
             f.gaps.iter().any(|g| g.contains("nested too deeply")),
             "{:?}",
             f.gaps
         );
-        let g = read(&Fs::under(r), "/etc/missing.conf");
+        let g = read(&Fs::under(r), "/etc/missing.conf", &Default::default());
         assert_eq!(g.gaps, ["/etc/missing.conf: not found"]);
     }
 }

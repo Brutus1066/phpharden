@@ -2,7 +2,7 @@
 //! and what to change. Values that depend on how PHP is started (`${VAR}`) are said to be
 //! unknown instead of judged.
 
-use crate::config::{Effective, Origin, Setting};
+use crate::config::{self, Effective, Origin, Setting};
 use crate::fpm::{Fpm, Pool, Value};
 use crate::ini;
 use crate::layout::Sapi;
@@ -60,7 +60,7 @@ impl Finding {
 
     fn at(mut self, key: &str, s: &Setting) -> Finding {
         self.setting = Some(key.into());
-        self.value = Some(shown_value(s));
+        self.value = Some(config::shown_setting(key, s));
         self.source = Some(s.origin.describe());
         self
     }
@@ -75,21 +75,6 @@ impl Finding {
         self.source = Some(format!("{file}:{line}"));
         self
     }
-}
-
-/// A value as a person reads it: booleans as On/Off when written that way.
-fn shown_value(s: &Setting) -> String {
-    let raw = s.raw.trim();
-    if raw.is_empty() && s.value.is_empty() {
-        return "(empty)".into();
-    }
-    if s.origin.is_default() {
-        return match s.value.as_str() {
-            "" => "(empty)".into(),
-            v => v.into(),
-        };
-    }
-    raw.to_string()
 }
 
 fn on(s: &Setting) -> bool {
@@ -122,6 +107,21 @@ pub fn settings(e: &Effective, sapi: Sapi, version: Option<&str>) -> Vec<Finding
     let mut out = Vec::new();
     let web = sapi.web();
     let get = |k: &str| e.get(k);
+    for (file, line, why) in &e.broken {
+        let mut f = Finding::new(
+            "ini.syntax",
+            Severity::Medium,
+            "PHP stops reading a settings file halfway",
+            &format!(
+                "{file}, line {line}: {why}. Every setting after it in this file is not used, whatever it says."
+            ),
+            "Correct the line, then restart PHP and run phpharden again: the settings after it will count.",
+        );
+        f.setting = Some("line".into());
+        f.value = Some(line.to_string());
+        f.source = Some(format!("{file}:{line}"));
+        out.push(f);
+    }
     // Values that come from the environment are not judged.
     let mut unknown = |k: &str, s: &Setting, out: &mut Vec<Finding>| -> bool {
         if s.unresolved.is_empty() {
@@ -322,6 +322,95 @@ pub fn settings(e: &Effective, sapi: Sapi, version: Option<&str>) -> Vec<Finding
         );
     }
 
+    if web
+        && let Some(s) = get("register_argc_argv")
+        && !unknown("register_argc_argv", &s, &mut out)
+        && on(&s)
+        // PHP 8.5 turned it off by default: without the version the default is not known.
+        && (!s.origin.is_default() || version.is_some())
+    {
+        out.push(
+            Finding::new(
+                "register_argc_argv",
+                Severity::Medium,
+                "Visitors can pass command-line arguments to scripts",
+                "The part of an address after ? becomes $argv. Scripts made for the command line then obey a visitor: attackers have run code this way through PEAR's pearcmd.php and Craft CMS (CVE-2024-56145).",
+                "register_argc_argv = Off (the php command always has it on)",
+            )
+            .at("register_argc_argv", &s),
+        );
+    }
+    if matches!(sapi, Sapi::Cgi | Sapi::Shared)
+        && let Some(s) = get("cgi.force_redirect")
+        && !unknown("cgi.force_redirect", &s, &mut out)
+        && !on(&s)
+    {
+        out.push(
+            Finding::new(
+                "cgi.force_redirect",
+                if sapi == Sapi::Cgi {
+                    Severity::Medium
+                } else {
+                    Severity::Low
+                },
+                "php-cgi can be called directly",
+                "If php-cgi is inside a folder the web server serves, a visitor can call it by its address and have it read files past the server's own access rules. It has to be off with IIS, and does not matter where php-cgi is not used.",
+                "cgi.force_redirect = On, except with IIS.",
+            )
+            .at("cgi.force_redirect", &s),
+        );
+    }
+    if web
+        && let Some(s) = get("mysqli.default_pw")
+        && s.unresolved.is_empty()
+        && !s.value.is_empty()
+    {
+        out.push(
+            Finding::new(
+                "mysqli.default_pw",
+                Severity::Medium,
+                "A database password is in PHP's settings",
+                "Every script of every site can read it with ini_get(), and phpinfo() pages show it.",
+                "Remove it, and give each application its own password in its own configuration.",
+            )
+            .at("mysqli.default_pw", &s),
+        );
+    }
+    for (k, unlimited, title, fix) in [
+        (
+            "memory_limit",
+            "-1",
+            "One request may use all of the server's memory",
+            "memory_limit = 128M, or what the largest page needs.",
+        ),
+        (
+            "max_execution_time",
+            "0",
+            "A script may run for ever",
+            "max_execution_time = 30, or what the slowest page needs.",
+        ),
+    ] {
+        if web
+            && let Some(s) = get(k)
+            && !unknown(k, &s, &mut out)
+            && ini::leading_number(&s.value).to_string() == unlimited
+        {
+            out.push(
+                Finding::new(
+                    k,
+                    Severity::Low,
+                    title,
+                    "A few requests to a slow or hungry page are then enough to stop the server.",
+                    fix,
+                )
+                .at(k, &s),
+            );
+        }
+    }
+    if web {
+        xdebug(e, &mut out, &mut unknown);
+    }
+
     // Sessions: only for web parts.
     if web {
         session_checks(e, version, &mut out, &mut unknown);
@@ -383,11 +472,47 @@ pub fn settings(e: &Effective, sapi: Sapi, version: Option<&str>) -> Vec<Finding
             }
         }
     }
+    if web
+        && let Some(s) = get("disable_functions")
+        && s.unresolved.is_empty()
+    {
+        let off: Vec<&str> = s.value.split([',', ' ']).map(str::trim).collect();
+        let open: Vec<&str> = RUN_PROGRAMS
+            .iter()
+            .copied()
+            .filter(|f| !off.contains(f))
+            .collect();
+        if !open.is_empty() && open.len() < RUN_PROGRAMS.len() {
+            out.push(
+                Finding::new(
+                    "disable_functions.partial",
+                    Severity::Low,
+                    "Some functions that run programs are off, others are not",
+                    &format!(
+                        "{} still can run any command, so turning off the others stops nobody.",
+                        open.join(", ")
+                    ),
+                    &format!(
+                        "Add {} to disable_functions, if no application needs them.",
+                        open.join(",")
+                    ),
+                )
+                .at("disable_functions", &s),
+            );
+        }
+    }
     if !e.scoped.is_empty() {
         let scopes: Vec<String> = e
             .scoped
             .iter()
-            .map(|s| format!("{} ({}={})", s.scope, s.key, s.value))
+            .map(|s| {
+                format!(
+                    "{} ({} = {})",
+                    s.scope,
+                    s.key,
+                    config::shown(&s.key, &s.value)
+                )
+            })
             .collect();
         out.push(Finding::new(
             "scoped-settings",
@@ -398,6 +523,77 @@ pub fn settings(e: &Effective, sapi: Sapi, version: Option<&str>) -> Vec<Finding
         ));
     }
     out
+}
+
+/// PHP's functions that start other programs.
+const RUN_PROGRAMS: [&str; 6] = [
+    "exec",
+    "passthru",
+    "shell_exec",
+    "system",
+    "proc_open",
+    "popen",
+];
+
+/// Xdebug on a web server (xdebug.org/docs/all_settings, Xdebug 3).
+fn xdebug(
+    e: &Effective,
+    out: &mut Vec<Finding>,
+    unknown: &mut dyn FnMut(&str, &Setting, &mut Vec<Finding>) -> bool,
+) {
+    let loaded = e.extensions.iter().any(|x| {
+        x.rsplit(['/', '\\'])
+            .next()
+            .is_some_and(|name| name.to_ascii_lowercase().contains("xdebug"))
+    });
+    let Some(mode) = e.get("xdebug.mode").filter(|_| loaded) else {
+        return;
+    };
+    if unknown("xdebug.mode", &mode, out) {
+        return;
+    }
+    let modes: Vec<&str> = mode.value.split(',').map(str::trim).collect();
+    if modes.contains(&"debug") {
+        let on = |k: &str| {
+            e.get(k)
+                .filter(|s| s.unresolved.is_empty())
+                .is_some_and(|s| ini::truthy(&s.value))
+        };
+        let (sev, title, why) = if on("xdebug.discover_client_host") {
+            (
+                Severity::High,
+                "Any visitor can debug this server and run code",
+                "Xdebug's debugger connects back to whoever makes the request (xdebug.discover_client_host is on). A debugger can run any PHP code.",
+            )
+        } else {
+            (
+                Severity::Medium,
+                "Xdebug's debugger is on",
+                "For a request that asks for it, PHP connects to a debugger at xdebug.client_host and lets it run any code. It also slows every page.",
+            )
+        };
+        out.push(
+            Finding::new(
+                "xdebug.debug",
+                sev,
+                title,
+                why,
+                "Remove Xdebug from the web server's PHP, or set xdebug.mode = off.",
+            )
+            .at("xdebug.mode", &mode),
+        );
+    } else if modes.iter().any(|m| !m.is_empty() && *m != "off") {
+        out.push(
+            Finding::new(
+                "xdebug.loaded",
+                Severity::Low,
+                "Xdebug is loaded",
+                "It is made for development: it slows every page, and errors that are shown include the values of variables. An XDEBUG_MODE variable in PHP's environment would replace this mode.",
+                "Remove Xdebug from the web server's PHP, or set xdebug.mode = off.",
+            )
+            .at("xdebug.mode", &mode),
+        );
+    }
 }
 
 fn session_checks(
@@ -782,16 +978,29 @@ pub fn fpm_wide(f: &Fpm, base: &Effective, version: Option<&str>) -> Vec<Finding
 /// php_value/php_admin_value on top.
 ///
 /// FPM applies every php_value first and every php_admin_value after (fpm_php.c), so an admin
-/// value wins whatever the order in the files.
+/// value wins whatever the order in the files. Within each kind the *first* line wins: FPM puts
+/// each new line at the front of its list (fpm_conf.c, fpm_conf_set_array) and applies the list
+/// from the front.
 pub fn pool_effective(base: &Effective, p: &Pool) -> Effective {
     let mut e = base.clone();
-    let plain = p.php.iter().filter(|v| !v.admin);
-    for v in plain.chain(p.php.iter().filter(|v| v.admin)) {
-        e.set.insert(
+    let plain = p.php.iter().rev().filter(|v| !v.admin);
+    for v in plain.chain(p.php.iter().rev().filter(|v| v.admin)) {
+        // fpm_php.c: functions turned off for a pool are added to php.ini's.
+        let before = e
+            .set
+            .get(&v.key)
+            .filter(|s| v.key == "disable_functions" && !s.value.trim().is_empty())
+            .map(|s| s.value.clone());
+        let value = match before {
+            Some(b) if v.value.trim().is_empty() => b,
+            Some(b) => format!("{b},{}", v.value),
+            None => v.value.clone(),
+        };
+        e.put(
             v.key.clone(),
             Setting {
-                value: v.value.clone(),
-                raw: v.value.clone(),
+                raw: value.clone(),
+                value,
                 origin: Origin::Pool {
                     file: v.file.clone(),
                     line: v.line,
@@ -1089,6 +1298,28 @@ mod tests {
     }
 
     #[test]
+    fn the_first_of_two_php_value_lines_wins() {
+        let mut p = pool_with(&[]);
+        for (value, line) in [("64M", 3), ("-1", 9)] {
+            p.php.push(crate::fpm::PhpValue {
+                key: "memory_limit".into(),
+                value: value.into(),
+                file: "/etc/php-fpm.d/www.conf".into(),
+                line,
+                admin: false,
+                unresolved: vec![],
+            });
+        }
+        assert_eq!(
+            pool_effective(&eff(""), &p)
+                .get("memory_limit")
+                .unwrap()
+                .value,
+            "64M"
+        );
+    }
+
+    #[test]
     fn php_admin_value_wins_whatever_the_order() {
         let mut p = pool_with(&[]);
         for (value, line, admin) in [("Off", 3, true), ("On", 9, false)] {
@@ -1104,6 +1335,119 @@ mod tests {
         let e = pool_effective(&eff(""), &p);
         assert_eq!(e.get("display_errors").unwrap().value, "Off");
         assert!(!ids(&settings(&e, Sapi::Fpm, None)).contains(&"display_errors"));
+    }
+
+    #[test]
+    fn xdebug_on_a_web_server() {
+        let got = |text: &str, sapi| -> Vec<(String, Severity)> {
+            settings(&eff(text), sapi, Some("8.4"))
+                .into_iter()
+                .filter(|f| f.id.starts_with("xdebug"))
+                .map(|f| (f.id, f.severity))
+                .collect()
+        };
+        let one = |id: &str, s| vec![(id.to_string(), s)];
+        let on = "zend_extension=/usr/lib/php/20240924/xdebug.so\n";
+        assert_eq!(got(on, Sapi::Fpm), one("xdebug.loaded", Severity::Low));
+        assert!(got(on, Sapi::Cli).is_empty());
+        assert!(
+            got("xdebug.mode = debug\n", Sapi::Fpm).is_empty(),
+            "not loaded"
+        );
+        assert!(got(&format!("{on}xdebug.mode = off\n"), Sapi::Fpm).is_empty());
+        let debug = format!("{on}xdebug.mode = develop,debug\n");
+        assert_eq!(
+            got(&debug, Sapi::Fpm),
+            one("xdebug.debug", Severity::Medium)
+        );
+        assert_eq!(
+            got(
+                &format!("{debug}xdebug.discover_client_host = 1\n"),
+                Sapi::Fpm
+            ),
+            one("xdebug.debug", Severity::High)
+        );
+        assert_eq!(
+            got(&format!("{on}xdebug.mode = ${{M}}\n"), Sapi::Fpm),
+            one("xdebug.mode.unknown", Severity::Info)
+        );
+    }
+
+    #[test]
+    fn functions_left_on() {
+        let find = |text: &str| {
+            settings(&eff(text), Sapi::Fpm, None)
+                .into_iter()
+                .find(|f| f.id == "disable_functions.partial")
+        };
+        let f = find("disable_functions = exec, system,passthru,shell_exec\n").unwrap();
+        assert!(f.why.starts_with("proc_open, popen still can"), "{}", f.why);
+        assert!(
+            find("disable_functions = exec,passthru,shell_exec,system,proc_open,popen\n").is_none()
+        );
+        assert!(find("disable_functions = phpinfo\n").is_none());
+        // A pool adds to php.ini's list.
+        let mut p = pool_with(&[]);
+        p.php.push(crate::fpm::PhpValue {
+            key: "disable_functions".into(),
+            value: "proc_open,popen".into(),
+            file: "/etc/php-fpm.d/www.conf".into(),
+            line: 9,
+            admin: true,
+            unresolved: vec![],
+        });
+        let e = pool_effective(
+            &eff("disable_functions = exec,passthru,shell_exec,system\n"),
+            &p,
+        );
+        assert!(!ids(&settings(&e, Sapi::Fpm, None)).contains(&"disable_functions.partial"));
+    }
+
+    #[test]
+    fn arguments_limits_and_a_password() {
+        let get = |text: &str, v| ids(&settings(&eff(text), Sapi::Fpm, v)).join(" ");
+        assert!(get("", Some("8.4")).contains("register_argc_argv"));
+        assert!(
+            !get("", None).contains("register_argc_argv"),
+            "8.5 changed the default"
+        );
+        assert!(get("register_argc_argv = 1\n", None).contains("register_argc_argv"));
+        let all = get(
+            "memory_limit = -1\nmax_execution_time = 0\nmysqli.default_pw = x\n",
+            None,
+        );
+        for id in ["memory_limit", "max_execution_time", "mysqli.default_pw"] {
+            assert!(all.contains(id), "{id} missing from {all}");
+        }
+        let f = settings(
+            &eff("mysqli.default_pw = hunter2\n[PATH=/a]\nmysqli.default_pw = hunter3\n"),
+            Sapi::Fpm,
+            None,
+        );
+        assert!(!format!("{f:?}").contains("hunter"));
+    }
+
+    #[test]
+    fn a_broken_file_is_said_in_every_part() {
+        let f = settings(
+            &eff("error_log = a=b\ndisplay_errors = Off\n"),
+            Sapi::Cli,
+            None,
+        );
+        assert_eq!(
+            (f[0].id.as_str(), f[0].severity),
+            ("ini.syntax", Severity::Medium)
+        );
+        assert_eq!(f[0].source.as_deref(), Some("/etc/php.ini:1"));
+        let f = settings(
+            &eff("error_log = a=b\ndisplay_errors = Off\n"),
+            Sapi::Fpm,
+            None,
+        );
+        assert!(
+            ids(&f).contains(&"display_errors"),
+            "the line after it does not count"
+        );
     }
 
     #[test]

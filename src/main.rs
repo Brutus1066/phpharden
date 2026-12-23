@@ -21,7 +21,7 @@ struct Cli {
     audit: AuditArgs,
 }
 
-const EXIT_HELP: &str = "Exit codes: 0 nothing at or above --fail-on (high by default), 2 findings at or above it, 1 error.";
+const EXIT_HELP: &str = "Exit codes: 0 nothing at or above --fail-on (high by default), 1 findings at or above it, 2 could not run or could not read everything.";
 
 #[derive(Subcommand)]
 enum Command {
@@ -29,6 +29,24 @@ enum Command {
     Menu,
     /// Audit PHP's settings (the default).
     Audit(AuditArgs),
+    /// Which value a setting really has in each part of PHP, and which file decides it.
+    Why {
+        /// The setting, as php.ini names it, such as display_errors.
+        setting: String,
+        #[command(flatten)]
+        what: WhatArgs,
+        /// Print JSON instead of a report.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the settings to change as ready lines, with where each belongs. Writes nothing.
+    Fix {
+        #[command(flatten)]
+        what: WhatArgs,
+        /// Leave out a finding by its id. Can be given more than once.
+        #[arg(long, value_name = "ID")]
+        ignore: Vec<String>,
+    },
     /// Show an example with a made-up server, offline.
     Demo {
         #[command(flatten)]
@@ -36,8 +54,9 @@ enum Command {
     },
 }
 
+/// Which PHP to look at.
 #[derive(Args, Clone, Default)]
-pub struct AuditArgs {
+pub struct WhatArgs {
     /// Audit a Linux system's files under this folder (a mounted disk, a container's files)
     /// instead of this computer.
     #[arg(long, value_name = "DIR", conflicts_with_all = ["ini", "fpm"])]
@@ -51,13 +70,22 @@ pub struct AuditArgs {
     /// Audit this PHP-FPM file (php-fpm.conf, with its includes) and its pools.
     #[arg(long, value_name = "FILE")]
     fpm: Option<String>,
+}
+
+#[derive(Args, Clone, Default)]
+pub struct AuditArgs {
+    #[command(flatten)]
+    what: WhatArgs,
     /// A web site's document root: also judge the .user.ini files in it and its folders.
     /// Can be given more than once. With --root, the path is inside that folder.
     #[arg(long, value_name = "DIR")]
     webroot: Vec<String>,
     #[command(flatten)]
     out: OutputArgs,
-    /// Exit 2 when there is a finding of this level or worse.
+    /// Leave out a finding by its id (shown by --json). Can be given more than once.
+    #[arg(long, value_name = "ID")]
+    ignore: Vec<String>,
+    /// Exit 1 when there is a finding of this level or worse.
     #[arg(long, value_enum, default_value_t = FailOn::High)]
     fail_on: FailOn,
 }
@@ -81,7 +109,7 @@ enum FailOn {
     High,
     Medium,
     Low,
-    /// Always exit 0 when the audit ran.
+    /// Never exit 1.
     Never,
 }
 
@@ -97,12 +125,11 @@ impl FailOn {
 }
 
 fn main() -> ExitCode {
-    // Usage errors exit 1: 2 means "findings".
     let cli = match Cli::try_parse() {
         Ok(c) => c,
         Err(e) => {
             let _ = e.print();
-            return ExitCode::from(if e.use_stderr() { 1 } else { 0 });
+            return ExitCode::from(if e.use_stderr() { 2 } else { 0 });
         }
     };
     let bare = std::env::args_os().len() == 1
@@ -113,6 +140,12 @@ fn main() -> ExitCode {
         Some(Command::Menu) => menu::run(),
         None => run_audit(cli.audit),
         Some(Command::Audit(a)) => run_audit(a),
+        Some(Command::Why {
+            setting,
+            what,
+            json,
+        }) => why(&setting, &what, json),
+        Some(Command::Fix { what, ignore }) => fix(&what, &ignore),
         Some(Command::Demo { out }) => demo(out),
     };
     match result {
@@ -123,7 +156,7 @@ fn main() -> ExitCode {
                 anstyle::AnsiColor::BrightRed.on_default().bold().render(),
                 anstyle::Reset.render()
             );
-            ExitCode::from(1)
+            ExitCode::from(2)
         }
     }
 }
@@ -135,7 +168,7 @@ fn today() -> jiff::civil::Date {
         .date()
 }
 
-fn target(a: &AuditArgs) -> Target {
+fn target(a: &WhatArgs) -> Target {
     match (&a.root, &a.ini, &a.fpm) {
         (Some(r), _, _) => Target::Root(r.clone()),
         (None, None, None) => Target::ThisComputer,
@@ -165,8 +198,43 @@ fn check_report_name(out: &OutputArgs) -> Result<(), String> {
 
 pub fn run_audit(a: AuditArgs) -> Result<i32, String> {
     check_report_name(&a.out)?;
-    let result = audit::audit_with(&target(&a), &a.webroot, today())?;
+    let mut result = audit::audit_with(&target(&a.what), &a.webroot, today())?;
+    result.ignore(&a.ignore);
     show(&result, &a.out, a.fail_on, "how well PHP is set up")
+}
+
+fn why(setting: &str, what: &WhatArgs, json: bool) -> Result<i32, String> {
+    let result = audit::audit(&target(what), today())?;
+    let rows = phpharden::why::rows(&result, setting.trim());
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?
+        );
+    } else {
+        report::banner("which value PHP really uses");
+        if rows.is_empty() {
+            println!("  No PHP found.\n");
+        }
+        report::why(setting.trim(), &rows);
+        for g in &result.gaps {
+            println!("  could not read {g}");
+        }
+    }
+    Ok(if result.incomplete() { 2 } else { 0 })
+}
+
+fn fix(what: &WhatArgs, ignore: &[String]) -> Result<i32, String> {
+    let mut result = audit::audit(&target(what), today())?;
+    result.ignore(ignore);
+    if result.installs.is_empty() {
+        return Err("no PHP found; name its files with --ini and --fpm".into());
+    }
+    print!("{}", phpharden::fix::text(&result));
+    for g in &result.gaps {
+        anstream::eprintln!("could not read {g}");
+    }
+    Ok(if result.incomplete() { 2 } else { 0 })
 }
 
 fn show(result: &Audit, out: &OutputArgs, fail_on: FailOn, subtitle: &str) -> Result<i32, String> {
@@ -180,7 +248,9 @@ fn show(result: &Audit, out: &OutputArgs, fail_on: FailOn, subtitle: &str) -> Re
         report::print(result, out.all);
     }
     let mut code = match (fail_on.limit(), result.worst()) {
-        (Some(limit), Some(worst)) if worst <= limit => 2,
+        (Some(limit), Some(worst)) if worst <= limit => 1,
+        // Nothing bad was seen, but not everything could be: that is not a clean result.
+        _ if result.incomplete() => 2,
         _ => 0,
     };
     if let Some(p) = &out.report {
@@ -198,10 +268,9 @@ fn show(result: &Audit, out: &OutputArgs, fail_on: FailOn, subtitle: &str) -> Re
                 anstream::println!("  Report saved to {}", shown.display());
             }
             Ok(()) => {}
-            // The audit's own answer still counts: findings stay 2, otherwise 1.
             Err(e) => {
                 anstream::eprintln!("error: could not write {}: {e}", p.display());
-                code = code.max(1);
+                code = 2;
             }
         }
     }
@@ -219,6 +288,14 @@ pub fn demo(out: OutputArgs) -> Result<i32, String> {
         FailOn::High,
         "demo with a made-up server",
     )
+}
+
+pub fn fix_here() -> Result<i32, String> {
+    fix(&WhatArgs::default(), &[])
+}
+
+pub fn why_here(setting: &str) -> Result<i32, String> {
+    why(setting, &WhatArgs::default(), false)
 }
 
 pub fn report_file(path: PathBuf) -> Result<i32, String> {
